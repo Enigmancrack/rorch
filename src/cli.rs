@@ -15,7 +15,7 @@ use crate::config::{self, Config};
 use crate::engine::Engine;
 use crate::executors::{LiveSessions, RealWorker};
 use crate::model::RunState;
-use crate::store::Store;
+use crate::store::{Store, Usage};
 
 #[derive(Parser)]
 #[command(
@@ -104,6 +104,10 @@ enum Command {
         thread_id: String,
         #[arg(long = "json")]
         json_out: bool,
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+        #[arg(long)]
+        cursor: Option<i64>,
     },
     /// Delete runs older than the retention window.
     Prune {
@@ -220,7 +224,9 @@ pub async fn main() -> Result<()> {
         Command::Trace {
             thread_id,
             json_out,
-        } => trace(&thread_id, json_out).await,
+            limit,
+            cursor,
+        } => trace(&thread_id, json_out, limit, cursor).await,
         Command::Cancel { thread_id } => cancel(&thread_id).await,
         Command::Logs { thread_id, limit } => logs(&thread_id, limit).await,
         Command::Prune { days } => prune(days).await,
@@ -244,6 +250,7 @@ async fn run_command(
     };
     let api = Arc::new(Api::new(&cfg)?);
     let store = Store::open(&config::store_path()).await?;
+    let usage_store = store.clone();
     let bus = Arc::new(Bus::open(&thread_id, &config::bus_path()).await?);
     let brain = brain::make_brain(&cfg, api.clone()).await?;
     let live: LiveSessions = Arc::new(Mutex::new(HashSet::new()));
@@ -276,7 +283,7 @@ async fn run_command(
 
     let state = engine.run(&goal, &acceptance, &thread_id, resume).await?;
     if json_out {
-        print_json(&state);
+        print_json(&state, usage_store.usage(&thread_id).await?);
     } else {
         print_result(&state);
     }
@@ -321,7 +328,7 @@ fn print_result(state: &RunState) {
     }
 }
 
-fn print_json(state: &RunState) {
+fn print_json(state: &RunState, usage: Usage) {
     let tasks: Vec<_> = state
         .results
         .iter()
@@ -331,14 +338,18 @@ fn print_json(state: &RunState) {
                 "role": result.role,
                 "ok": result.ok,
                 "output": result.output,
+                "output_tokens": result.tokens,
+                "reported_cost": result.cost,
             })
         })
         .collect();
     let payload = serde_json::json!({
+        "schema_version": 1,
         "thread_id": state.run_id,
         "verdict": state.verdict,
         "rounds": state.rounds,
         "synthesis": state.synthesis,
+        "usage": usage,
         "tasks": tasks,
     });
     println!(
@@ -413,26 +424,34 @@ fn status_style(status: &str) -> &'static str {
     }
 }
 
-async fn trace(thread_id: &str, json_out: bool) -> Result<()> {
+async fn trace(thread_id: &str, json_out: bool, limit: usize, cursor: Option<i64>) -> Result<()> {
+    if limit == 0 {
+        bail!("trace --limit must be greater than zero");
+    }
+    if cursor.is_some_and(|value| value <= 0) {
+        bail!("trace --cursor must be greater than zero");
+    }
     let store = Store::open(&config::store_path()).await?;
     let record = store
         .load_run(thread_id)
         .await?
         .ok_or_else(|| anyhow!("run {thread_id} not found"))?;
-    let events = store.trace_events(thread_id).await?;
+    let page = store.trace_page(thread_id, limit, cursor).await?;
     let tasks = store.task_state(thread_id).await?;
-    let start = events.first().map(|event| event.ts).unwrap_or(0);
-    let end = events.last().map(|event| event.ts).unwrap_or(start);
+    let usage = store.usage(thread_id).await?;
 
     if json_out {
         let payload = serde_json::json!({
+            "schema_version": 1,
             "thread_id": thread_id,
             "phase": record.phase,
             "verdict": record.state.verdict,
             "rounds": record.state.rounds,
             "error": record.error,
-            "duration_ms": end - start,
-            "events": events,
+            "duration_ms": page.duration_ms,
+            "events": page.events,
+            "next_cursor": page.next_cursor,
+            "usage": usage,
             "tasks": tasks,
         });
         println!(
@@ -449,15 +468,15 @@ async fn trace(thread_id: &str, json_out: bool) -> Result<()> {
             record.phase,
             record.state.verdict.as_deref().unwrap_or("-"),
             record.state.rounds,
-            human_ms(end - start)
+            human_ms(page.duration_ms)
         )
         .bold()
     );
     if let Some(error) = &record.error {
         println!("  error: {error}");
     }
-    for event in &events {
-        let offset = (event.ts - start) as f64 / 1000.0;
+    for event in &page.events {
+        let offset = (event.ts - page.start_ts) as f64 / 1000.0;
         let task = event
             .task_id
             .as_ref()
@@ -467,6 +486,9 @@ async fn trace(thread_id: &str, json_out: bool) -> Result<()> {
             "  +{offset:>7.2}s  {:<9} {:<5} {}{task}",
             event.phase, event.level, event.message
         );
+    }
+    if let Some(next_cursor) = page.next_cursor {
+        println!("  more events: rorch trace {thread_id} --cursor {next_cursor} --limit {limit}");
     }
     if !tasks.is_empty() {
         println!("{}", "  tasks".bold());
@@ -510,8 +532,8 @@ async fn status(limit: usize) -> Result<()> {
             .map(|e| format!(" · {}", e.chars().take(80).collect::<String>()))
             .unwrap_or_default();
         println!(
-            "{}  {:<9} verdict={:<10} rounds={}{error}",
-            run.id, run.phase, verdict, run.rounds
+            "{}  {:<9} verdict={:<10} rounds={} output_tokens={} reported_cost={:.6}{error}",
+            run.id, run.phase, verdict, run.rounds, run.output_tokens, run.reported_cost
         );
     }
     Ok(())
@@ -706,6 +728,9 @@ async fn prune(days: Option<u64>) -> Result<()> {
     let store = Store::open(&config::store_path()).await?;
     let deleted = store.prune(days).await?;
     println!("deleted {deleted} run(s) older than {days} days");
+    let bus = Bus::open("", &config::bus_path()).await?;
+    let bus_deleted = bus.prune(days).await?;
+    println!("deleted {bus_deleted} bus message(s) older than {days} days");
     if cfg.keep_children {
         match prune_children(&cfg, days).await {
             Ok(count) => println!("deleted {count} rorch child session(s) older than {days} days"),
@@ -724,12 +749,17 @@ async fn prune_children(cfg: &Config, days: u64) -> Result<usize> {
     let mut deleted = 0;
     for session in api.list_sessions().await? {
         let is_orch = session.title.starts_with("[rorch] ");
+        let is_finished = session.outcome.is_some();
         let updated = session
             .time
             .updated
             .or(session.time.created)
             .unwrap_or(i64::MAX);
-        if is_orch && updated < cutoff && api.delete_session(&session.id).await.is_ok() {
+        if is_orch
+            && is_finished
+            && updated <= cutoff
+            && api.delete_session(&session.id).await.is_ok()
+        {
             deleted += 1;
         }
     }
@@ -812,3 +842,70 @@ const GRAPH: &str = r#"flowchart TD
   verify -->|pass| END([end])
   verify -->|fail, rounds left| replan
   replan --> plan"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use wiremock::matchers::{method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test]
+    async fn prune_children_deletes_only_old_rorch_sessions() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/session"))
+            .and(query_param("roots", "false"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [
+                    {
+                        "id": "old",
+                        "title": "[rorch] old",
+                        "outcome": "succeeded",
+                        "time": {"updated": 1}
+                    },
+                    {
+                        "id": "recent",
+                        "title": "[rorch] recent",
+                        "outcome": "succeeded",
+                        "time": {"updated": now_ms()}
+                    },
+                    {
+                        "id": "live",
+                        "title": "[rorch] live",
+                        "time": {"updated": 1}
+                    },
+                    {
+                        "id": "unmanaged",
+                        "title": "other agent",
+                        "outcome": "succeeded",
+                        "time": {"updated": 1}
+                    }
+                ]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/api/session/old"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+
+        let cfg = Config {
+            api_url: server.uri(),
+            api_password: "test".into(),
+            ..Config::default()
+        };
+        assert_eq!(prune_children(&cfg, 1).await.unwrap(), 1);
+
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request.method.as_str() == "DELETE")
+                .map(|request| request.url.path())
+                .collect::<Vec<_>>(),
+            vec!["/api/session/old"]
+        );
+    }
+}

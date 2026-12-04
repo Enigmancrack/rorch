@@ -30,6 +30,22 @@ async fn store_roundtrip_and_prune() {
         tokens: 3,
     };
     store.save_result("run-1", &result).await.unwrap();
+    store
+        .save_result(
+            "run-1",
+            &TaskResult {
+                task_id: "t2".into(),
+                role: "coder".into(),
+                output: "implemented".into(),
+                ok: true,
+                round: 1,
+                cost: 0.2,
+                tokens: 5,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
     store.set_phase("run-1", "dispatch").await.unwrap();
     store.set_outcome("run-1", None, 0, 0, None).await.unwrap();
 
@@ -46,6 +62,11 @@ async fn store_roundtrip_and_prune() {
 
     let runs = store.list_runs(10).await.unwrap();
     assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].output_tokens, 8);
+    assert!((runs[0].reported_cost - 0.3).abs() < 1e-9);
+    let usage = store.usage("run-1").await.unwrap();
+    assert_eq!(usage.output_tokens, 8);
+    assert!((usage.reported_cost - 0.3).abs() < 1e-9);
     assert_eq!(store.events("run-1", 10).await.unwrap().len(), 0);
 
     let deleted = store.prune(0).await.unwrap();
@@ -81,6 +102,28 @@ async fn bus_roundtrip() {
     assert_eq!(inbox[0].reply_to, question);
     assert_eq!(bus.log().await.unwrap().len(), 2);
     assert!(bus.find(&answer).await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn bus_prune_removes_only_messages_before_cutoff() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bus.sqlite");
+    let bus = Bus::open("run-bus", &path).await.unwrap();
+    let old = bus.send("t1", "t2", "old", "note", "").await.unwrap();
+    let recent = bus.send("t1", "t2", "recent", "note", "").await.unwrap();
+    drop(bus);
+
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute("UPDATE messages SET ts=1 WHERE id=?1", [&old])
+        .unwrap();
+    conn.execute("UPDATE messages SET ts=100 WHERE id=?1", [&recent])
+        .unwrap();
+    drop(conn);
+
+    let bus = Bus::open("run-bus", &path).await.unwrap();
+    assert_eq!(bus.prune_before(50.0).await.unwrap(), 1);
+    assert!(bus.find(&old).await.unwrap().is_none());
+    assert_eq!(bus.find(&recent).await.unwrap().unwrap().body, "recent");
 }
 
 #[tokio::test]
@@ -127,4 +170,33 @@ async fn trace_events_and_task_state_are_ordered() {
     assert_eq!(tasks[0].session_id.as_deref(), Some("ses_9"));
 
     assert!(store.trace_events("nope").await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn trace_page_cursor_continues_in_append_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("runs.sqlite")).await.unwrap();
+    store.upsert_run("run-page", "goal", &[]).await.unwrap();
+    for message in ["first", "second", "third"] {
+        store
+            .add_event("run-page", "work", "info", None, message, None)
+            .await
+            .unwrap();
+    }
+
+    let first = store.trace_page("run-page", 2, None).await.unwrap();
+    assert_eq!(
+        first
+            .events
+            .iter()
+            .map(|event| event.message.as_str())
+            .collect::<Vec<_>>(),
+        ["first", "second"]
+    );
+    let cursor = first.next_cursor.expect("there is another page");
+    let second = store.trace_page("run-page", 2, Some(cursor)).await.unwrap();
+    assert_eq!(second.events.len(), 1);
+    assert_eq!(second.events[0].message, "third");
+    assert!(second.next_cursor.is_none());
+    assert_eq!(first.duration_ms, second.duration_ms);
 }

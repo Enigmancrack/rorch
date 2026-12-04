@@ -51,11 +51,18 @@ Prebuilt `x86_64-unknown-linux-gnu` binary is attached to every GitHub release.
 rorch doctor --deep                                  # config, server, model, deep preflight
 rorch run "add retries to the HTTP client" -a "tests pass" --stream
 rorch run "audit the storage layer" --executor llm --json
-rorch status | resume <id> | logs <id> | trace <id> | cancel <id> | prune
+rorch status | resume <id> | logs <id> | trace <id> [--limit N] [--cursor ID] | cancel <id> | prune
 rorch graph [--run <id>] | explain | models
 rorch bus ask --run <id> --from t1 --to reviewer "is it safe?"
 rorch bus inbox --run <id> --who t1
 ```
+
+For a bus relay, a worker can ask another role a question during a run. The orchestrator
+creates an answer task for the recipient, records the answer in the bus and resumes the asking
+worker with that reply before synthesis. Inspect the conversation with
+`rorch bus log --run <id>`; `rorch bus inbox --run <id> --who t1` shows messages delivered to a
+specific worker. `rorch prune` removes bus messages older than the same retention window as
+stored runs.
 
 `rorch audit <path> --lang rust` runs the built-in three-task audit (structure, quality gate,
 risks with `file:line`).
@@ -68,16 +75,31 @@ risks with `file:line`).
 | `audit <path>` | structure + build/test/lint + risks, three fixed tasks |
 | `resume <thread-id>` | continue a stored run, skipping finished workers |
 | `status` / `logs` / `explain` | stored runs, event log, effective configuration |
-| `trace <id> [--json]` | run timeline: phases, events with offsets, task states, total duration |
+| `trace <id> [--json] [--limit N] [--cursor ID]` | paginated run timeline: events, task states, total duration and usage |
 | `graph [--run <id>]` | the state machine as Mermaid, or one run's tasks with their status |
 | `doctor [--deep]` | config, server, model, ledger; `--deep` runs a real preflight |
 | `models [--probe-all]` | what the endpoint offers, which model the brain resolved |
 | `cancel <thread-id>` | interrupt every live child session of a run |
-| `prune [--days N]` | drop old runs and old `[rorch]` child sessions |
+| `prune [--days N]` | drop old runs, bus messages and `[rorch]` child sessions |
 | `bus ask\|inbox\|log` | agent-to-agent questions through the orchestrator |
 
 Exit codes: `0` the command ran (the verdict says whether it passed), `1` infrastructure
 error, `2` bad CLI usage.
+
+### JSON output and usage
+
+`run --json` and `audit --json` emit schema version `1`: top-level `schema_version`,
+`thread_id`, `verdict`, `rounds`, `synthesis`, `usage` and `tasks`. Each task includes its
+`id`, `role`, `ok`, `output`, `output_tokens` and `reported_cost`. `trace --json` uses the
+same schema version and includes run metadata, `duration_ms`, one page of `events`, task
+states, `usage` and `next_cursor`. Event IDs are stable cursors within the local event store;
+pass the returned cursor to `--cursor` to fetch the next page. `--limit` defaults to 100 and
+must be greater than zero. Consumers should ignore unknown fields; incompatible shape changes
+will use a new schema version.
+
+Usage totals are sums of the output-token counts and costs reported by worker endpoints.
+`reported_cost` is not independently calculated; zero can mean that the endpoint did not
+provide cost data. `rorch status`, `run --json` and `trace --json` surface those totals.
 
 ## Executors
 
@@ -174,7 +196,7 @@ or `RORCH_API_URL` / `RORCH_API_PASSWORD`. The parent chat session comes from
 ```bash
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
-cargo test                    # 29 tests: API, pipeline, store, bus, tools, config, CLI
+cargo test                    # offline tests: API, pipeline, store, bus, tools, config, CLI
 rust-anything spec check .    # spec cases + fmt/clippy/test/unsafe/placeholders
 ```
 

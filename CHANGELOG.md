@@ -4,6 +4,16 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [2.2.0] — 2026-12-04
+
+### Added
+
+- Paginated `trace` output with event-ID cursors and a versioned JSON schema.
+- Output-token and endpoint-reported cost totals in run JSON, trace JSON and `status`.
+- Retention of old bus messages through `rorch prune`.
+- Integration coverage for child-session pruning and focused tests for trace pagination and bus retention.
+- README guidance for JSON consumers, usage fields and the bus relay.
+
 ## [2.1.0] — 2026-12-04
 
 ### Added

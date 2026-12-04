@@ -212,6 +212,22 @@ impl Bus {
         Ok(rows)
     }
 
+    pub async fn prune(&self, keep_days: u64) -> Result<usize> {
+        let cutoff = now_s() - keep_days as f64 * 86_400.0;
+        self.prune_before(cutoff).await
+    }
+
+    pub async fn prune_before(&self, cutoff: f64) -> Result<usize> {
+        let deleted = self
+            .conn
+            .call(move |c| {
+                let deleted = c.execute("DELETE FROM messages WHERE ts <= ?1", params![cutoff])?;
+                Ok::<_, rusqlite::Error>(deleted)
+            })
+            .await?;
+        Ok(deleted)
+    }
+
     pub async fn find(&self, id: &str) -> Result<Option<Message>> {
         let id = id.to_string();
         let row = self

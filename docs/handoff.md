@@ -5,12 +5,15 @@ State of the project for whoever (agent or human) continues next. Companion to
 
 ## Current state
 
-- **Version:** 2.1.0, published as a GitHub release with a prebuilt
-  `x86_64-unknown-linux-gnu` binary and its sha256.
+- **Version:** 2.2.0. The Linux release archive and SHA256 were built and verified locally;
+  no GitHub release or tag has been published.
 - **Language:** Rust only, no runtime inside the crate besides a running OpenCode server and
   an OpenAI-compatible brain endpoint.
-- **Gate:** green — `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
-  `cargo test` (29 tests), `rust-anything spec check .` (5 approved CLI cases).
+- **Code gate:** green — `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
+  `cargo test --all-targets` (34 tests).
+- **Spec gate:** `rust-anything` is unavailable in this environment, so `rust-anything spec check .`
+  and approval of the updated version snapshot remain outstanding. The five recorded CLI cases
+  were manually checked against the release binary.
 - **Coverage of behaviour:** API client (retry, poll, interrupt, export), full pipeline
   (pass, replan once, invalid plan fallback, bus questions, resume without re-dispatch),
   SQLite store and bus round-trip, tool jail and shell allowlist, config precedence and title
@@ -21,7 +24,7 @@ State of the project for whoever (agent or human) continues next. Companion to
 ```bash
 cargo test                        # offline
 cargo build --release
-./target/release/rorch --version  # rorch 2.0.2
+./target/release/rorch --version  # rorch 2.2.0
 ./target/release/rorch graph      # no server needed
 ./target/release/rorch explain    # needs a config, no server needed
 ```
@@ -43,26 +46,20 @@ With a live OpenCode server: `rorch doctor --deep`, then one small
 
 ## Observability
 
-`rorch trace <id>` reads `events` and `tasks` from the store and prints the timeline;
-`rorch trace <id> --json` is the machine-readable form; `rorch graph --run <id>` renders the
-task graph. These replace what LangGraph's checkpoint viewer gave the prototype, and they need
-no extra process.
+`rorch trace <id> [--limit N] [--cursor ID]` reads `events` and `tasks` from the store and prints
+a page of the timeline; `--json` emits schema version 1 and a cursor for the next page.
+`rorch status`, run JSON and trace JSON include output-token totals and endpoint-reported cost.
+`rorch graph --run <id>` renders the task graph. These replace what LangGraph's checkpoint
+viewer gave the prototype, and they need no extra process.
 
 ## Open work / next steps
 
-1. **Trace pagination.** `trace` loads the whole event log; a `--limit` and a cursor would
-   help on runs with thousands of events.
-2. **Integration test for prune.** `prune_children` is exercised only through the CLI; a
-   wiremock test that lists `[rorch]` sessions with old `time.updated` and asserts the DELETE
-   calls would close the last untested path.
-3. **Windows/MSRV CI.** Add a matrix job; the SIGPIPE block needs a non-unix branch review.
-4. **Structured `--json` schema.** `print_json` emits the run state; document it as a stable
-   schema or version it.
-5. **Cost accounting.** Tokens and cost per task are already polled; surface them in
-   `status`/`--json`.
-6. **Retention for `bus.sqlite`.** `prune` cleans runs and sessions, not bus rows.
-7. **Docs:** a worked example of the bus relay in the README (question → answer task →
-   replayed worker).
+1. **Complete spec approval.** Run `rust-anything spec check .` and approve the changed version
+   snapshot when the documented tool is available.
+2. **Windows/MSRV CI.** Add a matrix job only after reviewing the SIGPIPE and process-group
+   code paths; until then the support statement remains Linux-first.
+3. **Publish the release.** After spec approval and authorization, tag 2.2.0 and publish the
+   already verified Linux archive and sha256.
 
 ## Environment assumptions
 
