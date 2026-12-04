@@ -21,7 +21,7 @@ State of the project for whoever (agent or human) continues next. Companion to
 ```bash
 cargo test                        # offline
 cargo build --release
-./target/release/rorch --version  # rorch 2.0.1
+./target/release/rorch --version  # rorch 2.0.2
 ./target/release/rorch graph      # no server needed
 ./target/release/rorch explain    # needs a config, no server needed
 ```

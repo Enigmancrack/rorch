@@ -601,7 +601,7 @@ impl Store {
             .conn
             .call(move |c| {
                 let ids: Vec<String> = {
-                    let mut stmt = c.prepare("SELECT id FROM runs WHERE updated_at < ?1")?;
+                    let mut stmt = c.prepare("SELECT id FROM runs WHERE updated_at <= ?1")?;
                     stmt.query_map(params![cutoff], |r| r.get(0))?
                         .collect::<rusqlite::Result<Vec<String>>>()?
                 };

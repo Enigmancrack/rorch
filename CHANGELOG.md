@@ -4,6 +4,14 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [2.0.2] — 2026-12-04
+
+### Fixed
+
+- `prune` compared `updated_at < cutoff` with the cutoff taken at call time, so a run written
+  in the same millisecond as `prune --days 0` survived and the store test flaked on CI.
+  The comparison is inclusive now (`<=`), which makes pruning deterministic.
+
 ## [2.0.1] — 2026-12-04
 
 ### Fixed
