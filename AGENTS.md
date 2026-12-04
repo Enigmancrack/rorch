@@ -21,7 +21,7 @@ plan ──▶ dispatch ──▶ worker A ─┐
 
 ```bash
 cargo build --release            # target/release/rorch
-cargo test                       # 24 offline tests, no network, no OpenCode server needed
+cargo test                       # 29 offline tests, no network, no OpenCode server needed
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 rust-anything spec check .       # spec-first CLI cases + the same gate
@@ -43,7 +43,7 @@ OpenAI-compatible brain endpoint (`[llm] base_url`). `rorch doctor --deep` check
 | `src/tools.rs` | in-process read-only tools: `read_file`, `list_dir`, `grep`, allowlisted `shell` |
 | `src/config.rs` | config file → env → defaults, model refs, title template |
 | `src/model.rs` | shared types (`Task`, `TaskResult`, `RunState`, `Verdict`) |
-| `src/cli.rs` | command surface, banner, `--stream`, `--json` |
+| `src/cli.rs` | command surface, banner, `--stream`, `--json`, `trace`, `graph --run` |
 | `spec/` | spec-first CLI cases (`cases/*.toml`, `SPEC.md`, `RULES.md`) |
 | `tests/` | integration tests: API (wiremock), pipeline, store/bus, tools, config, CLI |
 

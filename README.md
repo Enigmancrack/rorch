@@ -51,8 +51,8 @@ Prebuilt `x86_64-unknown-linux-gnu` binary is attached to every GitHub release.
 rorch doctor --deep                                  # config, server, model, deep preflight
 rorch run "add retries to the HTTP client" -a "tests pass" --stream
 rorch run "audit the storage layer" --executor llm --json
-rorch status | resume <id> | logs <id> | cancel <id> | prune
-rorch graph | explain | models
+rorch status | resume <id> | logs <id> | trace <id> | cancel <id> | prune
+rorch graph [--run <id>] | explain | models
 rorch bus ask --run <id> --from t1 --to reviewer "is it safe?"
 rorch bus inbox --run <id> --who t1
 ```
@@ -68,11 +68,12 @@ risks with `file:line`).
 | `audit <path>` | structure + build/test/lint + risks, three fixed tasks |
 | `resume <thread-id>` | continue a stored run, skipping finished workers |
 | `status` / `logs` / `explain` | stored runs, event log, effective configuration |
+| `trace <id> [--json]` | run timeline: phases, events with offsets, task states, total duration |
+| `graph [--run <id>]` | the state machine as Mermaid, or one run's tasks with their status |
 | `doctor [--deep]` | config, server, model, ledger; `--deep` runs a real preflight |
 | `models [--probe-all]` | what the endpoint offers, which model the brain resolved |
 | `cancel <thread-id>` | interrupt every live child session of a run |
 | `prune [--days N]` | drop old runs and old `[rorch]` child sessions |
-| `graph` | the state machine as Mermaid |
 | `bus ask\|inbox\|log` | agent-to-agent questions through the orchestrator |
 
 Exit codes: `0` the command ran (the verdict says whether it passed), `1` infrastructure
@@ -173,7 +174,7 @@ or `RORCH_API_URL` / `RORCH_API_PASSWORD`. The parent chat session comes from
 ```bash
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
-cargo test                    # 24 tests: API, pipeline, store, bus, tools, config, CLI
+cargo test                    # 29 tests: API, pipeline, store, bus, tools, config, CLI
 rust-anything spec check .    # spec cases + fmt/clippy/test/unsafe/placeholders
 ```
 

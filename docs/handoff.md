@@ -5,12 +5,12 @@ State of the project for whoever (agent or human) continues next. Companion to
 
 ## Current state
 
-- **Version:** 2.0.1, published as a GitHub release with a prebuilt
+- **Version:** 2.1.0, published as a GitHub release with a prebuilt
   `x86_64-unknown-linux-gnu` binary and its sha256.
 - **Language:** Rust only, no runtime inside the crate besides a running OpenCode server and
   an OpenAI-compatible brain endpoint.
 - **Gate:** green — `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
-  `cargo test` (24 tests), `rust-anything spec check .` (5 approved CLI cases).
+  `cargo test` (29 tests), `rust-anything spec check .` (5 approved CLI cases).
 - **Coverage of behaviour:** API client (retry, poll, interrupt, export), full pipeline
   (pass, replan once, invalid plan fallback, bus questions, resume without re-dispatch),
   SQLite store and bus round-trip, tool jail and shell allowlist, config precedence and title
@@ -41,18 +41,27 @@ With a live OpenCode server: `rorch doctor --deep`, then one small
   honest about a failed verdict, but a `pass` is only as good as the criteria.
 - No TUI of its own: the UI is the stream and the OpenCode session panel.
 
+## Observability
+
+`rorch trace <id>` reads `events` and `tasks` from the store and prints the timeline;
+`rorch trace <id> --json` is the machine-readable form; `rorch graph --run <id>` renders the
+task graph. These replace what LangGraph's checkpoint viewer gave the prototype, and they need
+no extra process.
+
 ## Open work / next steps
 
-1. **Integration test for prune.** `prune_children` is exercised only through the CLI; a
+1. **Trace pagination.** `trace` loads the whole event log; a `--limit` and a cursor would
+   help on runs with thousands of events.
+2. **Integration test for prune.** `prune_children` is exercised only through the CLI; a
    wiremock test that lists `[rorch]` sessions with old `time.updated` and asserts the DELETE
    calls would close the last untested path.
-2. **Windows/MSRV CI.** Add a matrix job; the SIGPIPE block needs a non-unix branch review.
-3. **Structured `--json` schema.** `print_json` emits the run state; document it as a stable
+3. **Windows/MSRV CI.** Add a matrix job; the SIGPIPE block needs a non-unix branch review.
+4. **Structured `--json` schema.** `print_json` emits the run state; document it as a stable
    schema or version it.
-4. **Cost accounting.** Tokens and cost per task are already polled; surface them in
+5. **Cost accounting.** Tokens and cost per task are already polled; surface them in
    `status`/`--json`.
-5. **Retention for `bus.sqlite`.** `prune` cleans runs and sessions, not bus rows.
-6. **Docs:** a worked example of the bus relay in the README (question → answer task →
+6. **Retention for `bus.sqlite`.** `prune` cleans runs and sessions, not bus rows.
+7. **Docs:** a worked example of the bus relay in the README (question → answer task →
    replayed worker).
 
 ## Environment assumptions

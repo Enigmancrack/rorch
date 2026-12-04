@@ -82,3 +82,49 @@ async fn bus_roundtrip() {
     assert_eq!(bus.log().await.unwrap().len(), 2);
     assert!(bus.find(&answer).await.unwrap().is_some());
 }
+
+#[tokio::test]
+async fn trace_events_and_task_state_are_ordered() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("runs.sqlite")).await.unwrap();
+    store
+        .upsert_run("run-t", "goal", &["criterion".into()])
+        .await
+        .unwrap();
+    store
+        .save_tasks("run-t", 0, &[Task::work("t1", "researcher", "brief")])
+        .await
+        .unwrap();
+    store
+        .set_task_status("run-t", 0, "t1", "done", Some("ses_9"))
+        .await
+        .unwrap();
+    store
+        .add_event("run-t", "plan", "info", None, "planning", None)
+        .await
+        .unwrap();
+    store
+        .add_event(
+            "run-t",
+            "wave",
+            "info",
+            Some("t1"),
+            "dispatched",
+            Some("{}"),
+        )
+        .await
+        .unwrap();
+
+    let events = store.trace_events("run-t").await.unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].phase, "plan");
+    assert_eq!(events[1].task_id.as_deref(), Some("t1"));
+    assert!(events[1].ts >= events[0].ts);
+
+    let tasks = store.task_state("run-t").await.unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].status, "done");
+    assert_eq!(tasks[0].session_id.as_deref(), Some("ses_9"));
+
+    assert!(store.trace_events("nope").await.unwrap().is_empty());
+}

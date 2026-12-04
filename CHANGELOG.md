@@ -4,6 +4,21 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [2.1.0] — 2026-12-04
+
+### Added
+
+- `rorch trace <thread-id>` renders a run as a timeline straight from the SQLite `events`
+  table: relative timestamps, phase, level, task id and message, plus the task table and the
+  run's wall-clock duration. `--json` emits the same data (phase, verdict, rounds, error,
+  duration_ms, events, tasks) for tooling.
+- `rorch graph --run <thread-id>` draws the Mermaid flow of that specific run, grouping tasks
+  into round subgraphs and colouring nodes by status (done, running, pending, failed). Plain
+  `rorch graph` still prints the static state machine.
+
+Both replace the LangGraph checkpoint view the Python v1 offered, without reintroducing a
+runtime dependency: the data already lived in the store.
+
 ## [2.0.2] — 2026-12-04
 
 ### Fixed

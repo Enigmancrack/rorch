@@ -85,8 +85,12 @@ enum Command {
         #[arg(long = "probe-all")]
         probe_all: bool,
     },
-    /// Print the graph as Mermaid.
-    Graph,
+    /// Print the graph as Mermaid (the state machine, or one run with --run).
+    Graph {
+        /// Stored run id: prints its tasks instead of the state machine.
+        #[arg(long = "run")]
+        run: Option<String>,
+    },
     /// Interrupt every live child session of a run.
     Cancel { thread_id: String },
     /// Print the event log of a run.
@@ -94,6 +98,12 @@ enum Command {
         thread_id: String,
         #[arg(short = 'n', long, default_value_t = 200)]
         limit: usize,
+    },
+    /// Print the timeline of a run: phases, events, tasks and durations.
+    Trace {
+        thread_id: String,
+        #[arg(long = "json")]
+        json_out: bool,
     },
     /// Delete runs older than the retention window.
     Prune {
@@ -206,10 +216,11 @@ pub async fn main() -> Result<()> {
         Command::Explain => explain(),
         Command::Doctor { deep } => doctor(deep).await,
         Command::Models { probe_all } => models(probe_all).await,
-        Command::Graph => {
-            println!("{GRAPH}");
-            Ok(())
-        }
+        Command::Graph { run } => graph(run).await,
+        Command::Trace {
+            thread_id,
+            json_out,
+        } => trace(&thread_id, json_out).await,
         Command::Cancel { thread_id } => cancel(&thread_id).await,
         Command::Logs { thread_id, limit } => logs(&thread_id, limit).await,
         Command::Prune { days } => prune(days).await,
@@ -334,6 +345,155 @@ fn print_json(state: &RunState) {
         "{}",
         serde_json::to_string_pretty(&payload).unwrap_or_default()
     );
+}
+
+async fn graph(run: Option<String>) -> Result<()> {
+    let Some(run) = run else {
+        println!("{GRAPH}");
+        return Ok(());
+    };
+    let store = Store::open(&config::store_path()).await?;
+    let record = store
+        .load_run(&run)
+        .await?
+        .ok_or_else(|| anyhow!("run {run} not found"))?;
+    let tasks = store.task_state(&run).await?;
+    let round = record.state.round;
+    let rounds = record.state.rounds.max(round);
+    let verdict = record.state.verdict.as_deref().unwrap_or("-");
+    println!(
+        "%% rorch run {run} · phase {} · round {round}/{rounds} · verdict {verdict}",
+        record.phase
+    );
+    println!("flowchart LR");
+    println!("  subgraph round{round}[\"round {round}\"]");
+    if tasks.is_empty() {
+        println!("    empty[\"no tasks stored\"]");
+    }
+    for task in &tasks {
+        println!(
+            "    {}[\"{} · {} · {}\"]",
+            node_id(&task.id),
+            task.id,
+            task.role,
+            task.status
+        );
+    }
+    println!("  end");
+    for status in ["running", "done", "failed", "cancelled", "pending"] {
+        let ids: Vec<String> = tasks
+            .iter()
+            .filter(|task| task.status == status)
+            .map(|task| node_id(&task.id))
+            .collect();
+        if ids.is_empty() {
+            continue;
+        }
+        println!("  classDef {status} {}", status_style(status));
+        println!("  class {} {status}", ids.join(","));
+    }
+    Ok(())
+}
+
+fn node_id(id: &str) -> String {
+    let cleaned: String = id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    format!("t_{cleaned}")
+}
+
+fn status_style(status: &str) -> &'static str {
+    match status {
+        "done" => "fill:#1b5e20,color:#ffffff",
+        "failed" => "fill:#b71c1c,color:#ffffff",
+        "cancelled" => "fill:#616161,color:#ffffff",
+        "running" => "fill:#0d47a1,color:#ffffff",
+        _ => "fill:#37474f,color:#ffffff",
+    }
+}
+
+async fn trace(thread_id: &str, json_out: bool) -> Result<()> {
+    let store = Store::open(&config::store_path()).await?;
+    let record = store
+        .load_run(thread_id)
+        .await?
+        .ok_or_else(|| anyhow!("run {thread_id} not found"))?;
+    let events = store.trace_events(thread_id).await?;
+    let tasks = store.task_state(thread_id).await?;
+    let start = events.first().map(|event| event.ts).unwrap_or(0);
+    let end = events.last().map(|event| event.ts).unwrap_or(start);
+
+    if json_out {
+        let payload = serde_json::json!({
+            "thread_id": thread_id,
+            "phase": record.phase,
+            "verdict": record.state.verdict,
+            "rounds": record.state.rounds,
+            "error": record.error,
+            "duration_ms": end - start,
+            "events": events,
+            "tasks": tasks,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).unwrap_or_default()
+        );
+        return Ok(());
+    }
+
+    println!(
+        "{}",
+        format!(
+            "run {thread_id} · phase {} · verdict {} · {} round(s) · {}",
+            record.phase,
+            record.state.verdict.as_deref().unwrap_or("-"),
+            record.state.rounds,
+            human_ms(end - start)
+        )
+        .bold()
+    );
+    if let Some(error) = &record.error {
+        println!("  error: {error}");
+    }
+    for event in &events {
+        let offset = (event.ts - start) as f64 / 1000.0;
+        let task = event
+            .task_id
+            .as_ref()
+            .map(|id| format!(" [{id}]"))
+            .unwrap_or_default();
+        println!(
+            "  +{offset:>7.2}s  {:<9} {:<5} {}{task}",
+            event.phase, event.level, event.message
+        );
+    }
+    if !tasks.is_empty() {
+        println!("{}", "  tasks".bold());
+        for task in &tasks {
+            let session = task
+                .session_id
+                .as_deref()
+                .map(|id| format!("  {id}"))
+                .unwrap_or_default();
+            println!(
+                "    {:<10} {:<12} {}{session}",
+                task.id, task.role, task.status
+            );
+        }
+    }
+    Ok(())
+}
+
+fn human_ms(ms: i64) -> String {
+    if ms < 1_000 {
+        format!("{ms} ms")
+    } else if ms < 60_000 {
+        format!("{:.1} s", ms as f64 / 1000.0)
+    } else {
+        let secs = ms / 1000;
+        format!("{}m {:02}s", secs / 60, secs % 60)
+    }
 }
 
 async fn status(limit: usize) -> Result<()> {

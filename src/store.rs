@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use rusqlite::{OptionalExtension, params};
+use serde::Serialize;
 use tokio_rusqlite::Connection;
 
 use crate::model::{RunState, Task, TaskResult};
@@ -74,6 +75,25 @@ pub struct RunMeta {
     pub rounds: u32,
     pub error: Option<String>,
     pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EventRow {
+    pub ts: i64,
+    pub phase: String,
+    pub level: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TaskState {
+    pub id: String,
+    pub role: String,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -587,6 +607,59 @@ impl Store {
                             task.map(|t| format!("[{t}] ")).unwrap_or_default(),
                             message
                         ))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok::<_, rusqlite::Error>(rows)
+            })
+            .await?;
+        Ok(rows)
+    }
+
+    /// Full event timeline of a run, oldest first (append order, not timestamp order).
+    pub async fn trace_events(&self, run: &str) -> Result<Vec<EventRow>> {
+        let run = run.to_string();
+        let rows = self
+            .conn
+            .call(move |c| {
+                let mut stmt = c.prepare(
+                    "SELECT ts, phase, level, task_id, message FROM events
+                     WHERE run_id=?1 ORDER BY id",
+                )?;
+                let rows = stmt
+                    .query_map(params![run], |r| {
+                        Ok(EventRow {
+                            ts: r.get(0)?,
+                            phase: r.get(1)?,
+                            level: r.get(2)?,
+                            task_id: r.get(3)?,
+                            message: r.get(4)?,
+                        })
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok::<_, rusqlite::Error>(rows)
+            })
+            .await?;
+        Ok(rows)
+    }
+
+    /// Every task of a run with its latest status, oldest round first.
+    pub async fn task_state(&self, run: &str) -> Result<Vec<TaskState>> {
+        let run = run.to_string();
+        let rows = self
+            .conn
+            .call(move |c| {
+                let mut stmt = c.prepare(
+                    "SELECT id, role, status, session_id FROM tasks
+                     WHERE run_id=?1 ORDER BY round, rowid",
+                )?;
+                let rows = stmt
+                    .query_map(params![run], |r| {
+                        Ok(TaskState {
+                            id: r.get(0)?,
+                            role: r.get(1)?,
+                            status: r.get(2)?,
+                            session_id: r.get(3)?,
+                        })
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 Ok::<_, rusqlite::Error>(rows)

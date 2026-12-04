@@ -10,7 +10,7 @@ fn rorch() -> Command {
 fn version_carries_the_binary_name() {
     let out = rorch().arg("--version").output().unwrap();
     assert!(out.status.success());
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "rorch 2.0.2\n");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "rorch 2.1.0\n");
 }
 
 #[test]
@@ -72,4 +72,113 @@ fn explain_reports_the_effective_config_in_english() {
         text.contains("Child sessions: kept after they finish"),
         "{text}"
     );
+}
+
+async fn seeded_store(dir: &std::path::Path) -> std::path::PathBuf {
+    let path = dir.join("runs.sqlite");
+    let store = rorch::store::Store::open(&path).await.unwrap();
+    store
+        .upsert_run("abc123def456", "goal", &["crit".into()])
+        .await
+        .unwrap();
+    store.set_phase("abc123def456", "dispatch").await.unwrap();
+    store
+        .save_tasks(
+            "abc123def456",
+            1,
+            &[rorch::model::Task::work("t1", "researcher", "brief")],
+        )
+        .await
+        .unwrap();
+    store
+        .set_task_status("abc123def456", 1, "t1", "done", Some("ses_1"))
+        .await
+        .unwrap();
+    store
+        .add_event("abc123def456", "plan", "info", None, "planning", None)
+        .await
+        .unwrap();
+    store
+        .add_event(
+            "abc123def456",
+            "wave",
+            "info",
+            Some("t1"),
+            "dispatched",
+            None,
+        )
+        .await
+        .unwrap();
+    path
+}
+
+#[tokio::test]
+async fn trace_prints_the_timeline_and_tasks() {
+    let dir = tempfile::tempdir().unwrap();
+    let store_path = seeded_store(dir.path()).await;
+    let out = rorch()
+        .args(["trace", "abc123def456"])
+        .env("RORCH_STORE", &store_path)
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(text.contains("phase dispatch"), "{text}");
+    assert!(text.contains("planning"), "{text}");
+    assert!(text.contains("dispatched [t1]"), "{text}");
+    assert!(text.contains("t1"), "{text}");
+    assert!(text.contains("done"), "{text}");
+}
+
+#[tokio::test]
+async fn trace_json_is_machine_readable() {
+    let dir = tempfile::tempdir().unwrap();
+    let store_path = seeded_store(dir.path()).await;
+    let out = rorch()
+        .args(["trace", "abc123def456", "--json"])
+        .env("RORCH_STORE", &store_path)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let value: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("trace --json emits JSON");
+    assert_eq!(value["phase"], "dispatch");
+    assert_eq!(value["events"].as_array().unwrap().len(), 2);
+    assert_eq!(value["tasks"][0]["status"], "done");
+}
+
+#[tokio::test]
+async fn graph_with_run_shows_task_states() {
+    let dir = tempfile::tempdir().unwrap();
+    let store_path = seeded_store(dir.path()).await;
+    let out = rorch()
+        .args(["graph", "--run", "abc123def456"])
+        .env("RORCH_STORE", &store_path)
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(text.contains("flowchart LR"), "{text}");
+    assert!(text.contains("t_t1[\"t1 · researcher · done\"]"), "{text}");
+    assert!(text.contains("classDef done"), "{text}");
+}
+
+#[tokio::test]
+async fn trace_of_unknown_run_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = rorch()
+        .args(["trace", "nosuchrun"])
+        .env("RORCH_STORE", dir.path().join("empty.sqlite"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("not found"));
 }
