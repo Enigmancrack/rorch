@@ -14,6 +14,15 @@ All notable changes to this project are documented here. The format follows
 - Integration coverage for child-session pruning and focused tests for trace pagination and bus retention.
 - README guidance for JSON consumers, usage fields and the bus relay.
 
+### Fixed
+
+- `rorch audit` no longer requires `--lang`: the flag defaults to empty, matching the handler
+  branch and the documented form `rorch audit <path> [--lang L]`.
+- `--executor` and `--via` are validated by clap before a run starts (`session|subagent|tools|llm`
+  and `http|session`), so a typo fails with exit 2 instead of burning a run on a bogus worker
+  kind. Values are lower-cased on assignment, so `--executor Session` no longer falls through
+  to "unknown executor" at task time.
+
 ## [2.1.0] — 2026-12-04
 
 ### Added
