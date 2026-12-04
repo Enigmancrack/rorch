@@ -21,7 +21,11 @@ plan ──▶ dispatch ──▶ worker A ─┐
 
 ```bash
 cargo build --release            # target/release/rorch
+<<<<<<< HEAD
 cargo test                       # offline tests, no network, no OpenCode server needed
+=======
+cargo test                       # 32 offline tests, no network, no OpenCode server needed
+>>>>>>> e3caa36 (fix(cli): audit --lang optional, validate --executor/--via)
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 rust-anything spec check .       # spec-first CLI cases + the same gate

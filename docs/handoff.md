@@ -5,15 +5,13 @@ State of the project for whoever (agent or human) continues next. Companion to
 
 ## Current state
 
-- **Version:** 2.2.0. The Linux release archive and SHA256 were built and verified locally;
+- **Version:** 2.2.1.
   no GitHub release or tag has been published.
 - **Language:** Rust only, no runtime inside the crate besides a running OpenCode server and
   an OpenAI-compatible brain endpoint.
 - **Code gate:** green — `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
-  `cargo test --all-targets` (34 tests).
-- **Spec gate:** `rust-anything` is unavailable in this environment, so `rust-anything spec check .`
-  and approval of the updated version snapshot remain outstanding. The five recorded CLI cases
-  were manually checked against the release binary.
+  `cargo test --all-targets`.
+- **Spec gate:** `rust-anything spec check .` with five approved CLI cases.
 - **Coverage of behaviour:** API client (retry, poll, interrupt, export), full pipeline
   (pass, replan once, invalid plan fallback, bus questions, resume without re-dispatch),
   SQLite store and bus round-trip, tool jail and shell allowlist, config precedence and title
@@ -24,7 +22,7 @@ State of the project for whoever (agent or human) continues next. Companion to
 ```bash
 cargo test                        # offline
 cargo build --release
-./target/release/rorch --version  # rorch 2.2.0
+./target/release/rorch --version  # rorch 2.2.1
 ./target/release/rorch graph      # no server needed
 ./target/release/rorch explain    # needs a config, no server needed
 ```
@@ -58,7 +56,7 @@ viewer gave the prototype, and they need no extra process.
    snapshot when the documented tool is available.
 2. **Windows/MSRV CI.** Add a matrix job only after reviewing the SIGPIPE and process-group
    code paths; until then the support statement remains Linux-first.
-3. **Publish the release.** After spec approval and authorization, tag 2.2.0 and publish the
+3. **Publish the release.** After spec approval and authorization, tag 2.2.1 and publish the
    already verified Linux archive and sha256.
 
 ## Environment assumptions
