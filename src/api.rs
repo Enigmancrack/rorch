@@ -398,7 +398,7 @@ impl Api {
         info.model.and_then(|m| m.as_ref_model())
     }
 
-    /// Cheap reachability check used by `orch doctor`.
+    /// Cheap reachability check used by `rorch doctor`.
     pub async fn health(&self) -> Result<usize> {
         let payload = self.get("/api/session", 10).await?;
         let data = unwrap_data(payload);
