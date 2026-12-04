@@ -10,7 +10,7 @@ fn rorch() -> Command {
 fn version_carries_the_binary_name() {
     let out = rorch().arg("--version").output().unwrap();
     assert!(out.status.success());
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "rorch 2.1.0\n");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "rorch 2.2.0\n");
 }
 
 #[test]
@@ -146,9 +146,56 @@ async fn trace_json_is_machine_readable() {
     assert!(out.status.success());
     let value: serde_json::Value =
         serde_json::from_slice(&out.stdout).expect("trace --json emits JSON");
+    assert_eq!(value["schema_version"], 1);
     assert_eq!(value["phase"], "dispatch");
     assert_eq!(value["events"].as_array().unwrap().len(), 2);
     assert_eq!(value["tasks"][0]["status"], "done");
+}
+
+#[tokio::test]
+async fn trace_json_cursor_returns_following_event_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let store_path = seeded_store(dir.path()).await;
+    let first = rorch()
+        .args(["trace", "abc123def456", "--json", "--limit", "1"])
+        .env("RORCH_STORE", &store_path)
+        .output()
+        .unwrap();
+    assert!(first.status.success());
+    let first: serde_json::Value = serde_json::from_slice(&first.stdout).unwrap();
+    assert_eq!(first["events"].as_array().unwrap().len(), 1);
+    let cursor = first["next_cursor"].as_i64().unwrap().to_string();
+
+    let second = rorch()
+        .args([
+            "trace",
+            "abc123def456",
+            "--json",
+            "--limit",
+            "1",
+            "--cursor",
+            &cursor,
+        ])
+        .env("RORCH_STORE", &store_path)
+        .output()
+        .unwrap();
+    assert!(second.status.success());
+    let second: serde_json::Value = serde_json::from_slice(&second.stdout).unwrap();
+    assert_eq!(second["events"].as_array().unwrap().len(), 1);
+    assert_eq!(second["events"][0]["message"], "dispatched");
+    assert!(second["next_cursor"].is_null());
+}
+
+#[tokio::test]
+async fn trace_rejects_zero_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = rorch()
+        .args(["trace", "abc123def456", "--limit", "0"])
+        .env("RORCH_STORE", dir.path().join("empty.sqlite"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--limit"));
 }
 
 #[tokio::test]

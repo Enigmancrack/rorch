@@ -75,16 +75,34 @@ pub struct RunMeta {
     pub rounds: u32,
     pub error: Option<String>,
     pub updated_at: i64,
+    pub output_tokens: i64,
+    pub reported_cost: f64,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+pub struct Usage {
+    pub output_tokens: i64,
+    pub reported_cost: f64,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct EventRow {
+    pub id: i64,
     pub ts: i64,
     pub phase: String,
     pub level: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,
     pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TracePage {
+    pub events: Vec<EventRow>,
+    pub next_cursor: Option<i64>,
+    pub duration_ms: i64,
+    #[serde(skip)]
+    pub start_ts: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -537,7 +555,11 @@ impl Store {
             .conn
             .call(move |c| {
                 let mut stmt = c.prepare(
-                    "SELECT id, phase, verdict, rounds, error, updated_at FROM runs
+                    "SELECT runs.id, phase, verdict, rounds, error, updated_at,
+                            COALESCE(SUM(results.tokens), 0),
+                            COALESCE(SUM(results.cost), 0)
+                     FROM runs LEFT JOIN results ON results.run_id = runs.id
+                     GROUP BY runs.id
                      ORDER BY updated_at DESC LIMIT ?1",
                 )?;
                 let rows = stmt
@@ -549,6 +571,8 @@ impl Store {
                             rounds: r.get(3)?,
                             error: r.get(4)?,
                             updated_at: r.get(5)?,
+                            output_tokens: r.get(6)?,
+                            reported_cost: r.get(7)?,
                         })
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -556,6 +580,27 @@ impl Store {
             })
             .await?;
         Ok(rows)
+    }
+
+    pub async fn usage(&self, run: &str) -> Result<Usage> {
+        let run = run.to_string();
+        let usage = self
+            .conn
+            .call(move |c| {
+                c.query_row(
+                    "SELECT COALESCE(SUM(tokens), 0), COALESCE(SUM(cost), 0)
+                     FROM results WHERE run_id=?1",
+                    params![run],
+                    |row| {
+                        Ok(Usage {
+                            output_tokens: row.get(0)?,
+                            reported_cost: row.get(1)?,
+                        })
+                    },
+                )
+            })
+            .await?;
+        Ok(usage)
     }
 
     pub async fn add_event(
@@ -622,17 +667,18 @@ impl Store {
             .conn
             .call(move |c| {
                 let mut stmt = c.prepare(
-                    "SELECT ts, phase, level, task_id, message FROM events
+                    "SELECT id, ts, phase, level, task_id, message FROM events
                      WHERE run_id=?1 ORDER BY id",
                 )?;
                 let rows = stmt
                     .query_map(params![run], |r| {
                         Ok(EventRow {
-                            ts: r.get(0)?,
-                            phase: r.get(1)?,
-                            level: r.get(2)?,
-                            task_id: r.get(3)?,
-                            message: r.get(4)?,
+                            id: r.get(0)?,
+                            ts: r.get(1)?,
+                            phase: r.get(2)?,
+                            level: r.get(3)?,
+                            task_id: r.get(4)?,
+                            message: r.get(5)?,
                         })
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -640,6 +686,70 @@ impl Store {
             })
             .await?;
         Ok(rows)
+    }
+
+    /// Return one append-ordered event page and a cursor when more events remain.
+    pub async fn trace_page(
+        &self,
+        run: &str,
+        limit: usize,
+        after: Option<i64>,
+    ) -> Result<TracePage> {
+        let run = run.to_string();
+        let after = after.unwrap_or(0);
+        let limit = i64::try_from(limit).context("trace limit is too large")?;
+        if limit == 0 {
+            anyhow::bail!("trace limit must be greater than zero");
+        }
+        let query_limit = limit.checked_add(1).context("trace limit is too large")?;
+        let page = self
+            .conn
+            .call(move |c| {
+                let mut stmt = c.prepare(
+                    "SELECT id, ts, phase, level, task_id, message FROM events
+                     WHERE run_id=?1 AND id>?2 ORDER BY id LIMIT ?3",
+                )?;
+                let mut events = stmt
+                    .query_map(params![run, after, query_limit], |r| {
+                        Ok(EventRow {
+                            id: r.get(0)?,
+                            ts: r.get(1)?,
+                            phase: r.get(2)?,
+                            level: r.get(3)?,
+                            task_id: r.get(4)?,
+                            message: r.get(5)?,
+                        })
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                let has_more = events.len() as i64 > limit;
+                if has_more {
+                    events.pop();
+                }
+                let next_cursor = if has_more {
+                    events.last().map(|event| event.id)
+                } else {
+                    None
+                };
+                let (start_ts, duration_ms): (i64, i64) = c.query_row(
+                    "SELECT
+                        COALESCE((SELECT ts FROM events WHERE run_id=?1 ORDER BY id ASC LIMIT 1), 0),
+                        COALESCE(
+                            (SELECT ts FROM events WHERE run_id=?1 ORDER BY id DESC LIMIT 1) -
+                            (SELECT ts FROM events WHERE run_id=?1 ORDER BY id ASC LIMIT 1),
+                            0
+                        )",
+                    params![run],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                Ok::<_, rusqlite::Error>(TracePage {
+                    events,
+                    next_cursor,
+                    duration_ms,
+                    start_ts,
+                })
+            })
+            .await?;
+        Ok(page)
     }
 
     /// Every task of a run with its latest status, oldest round first.

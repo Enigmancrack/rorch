@@ -9,16 +9,17 @@ Rust replacement for the earlier Python/LangGraph prototype of the same tool.
 
 - `rorch run "<goal>" [-a <criterion>]... [--thread-id ID] [--executor session|subagent|tools|llm] [--brain MODEL] [--via http|session] [--stream] [--json]`
 - `rorch audit <path> [--lang L] [--no-stream] [--json]`
-- `rorch resume <thread-id>`, `rorch status`, `rorch explain`, `rorch doctor [--deep]`,
-  `rorch models [--probe-all]`, `rorch graph`, `rorch cancel <thread-id>`,
-  `rorch logs <thread-id>`, `rorch prune [--days N]`
+- `rorch resume <thread-id>`, `rorch status [-n N]`, `rorch explain`, `rorch doctor [--deep]`,
+  `rorch models [--probe-all]`, `rorch graph [--run ID]`, `rorch cancel <thread-id>`,
+  `rorch logs <thread-id> [-n N]`, `rorch trace <thread-id> [--json] [--limit N] [--cursor ID]`,
+  `rorch prune [--days N]`
 - `rorch bus ask|inbox|log --run <id> ...`
-- Configuration: `~/.config/rorch/config.toml` (`~/.config/orchestrator/config.toml` is still read) (`[llm]`, `[run]`, `[subagent]`,
-  `[subagent.role_agents]`, `[api]`, `[brain]`), overridden by `ORCH_*` environment
+- Configuration: `~/.config/rorch/config.toml` (`[llm]`, `[run]`, `[subagent]`,
+  `[subagent.role_agents]`, `[api]`, `[brain]`), overridden by `RORCH_*` environment
   variables.
 - The OpenCode server endpoint and password: `~/.local/state/opencode/service.json`
-  (or `ORCH_API_URL` / `ORCH_API_PASSWORD`).
-- The parent chat session: `OPENCODE_SESSION_ID` or `ORCH_PARENT_SESSION`.
+  (or `RORCH_API_URL` / `RORCH_API_PASSWORD`).
+- The parent chat session: `OPENCODE_SESSION_ID` or `RORCH_PARENT_SESSION`.
 - Brain endpoint: OpenAI-compatible `[llm] base_url` (default `http://127.0.0.1:3334/v1`).
 
 ## Outputs
@@ -26,12 +27,14 @@ Rust replacement for the earlier Python/LangGraph prototype of the same tool.
 - Human output on stdout: a configuration banner, `--stream` phase lines
   (`▶ plan`, `▶ wave`, `✅/❌ agent`, `▶ synthesis`, `▶ verify`), the synthesis and a
   per-agent summary. `--json` prints one object with `thread_id`, `verdict`, `rounds`,
-  `synthesis` and `tasks`.
+  `synthesis`, `usage` and `tasks`, with `schema_version = 1`.
+- `rorch trace --json` emits the run timeline with `schema_version = 1`, paginated events,
+  `next_cursor`, task states and run-wide usage totals.
 - State in `~/.local/share/rorch/runs.sqlite`: runs, tasks, results, events.
 - Bus messages in `~/.local/share/rorch/bus.sqlite`.
 - Child sessions are created under the parent session with the title template from
-  `[subagent] title_template`, and deleted after they finish unless
-  `[run] keep_children = true`.
+  `[subagent] title_template`; `rorch prune` removes old finished `[rorch]` sessions and
+  bus messages according to the retention window.
 - Exit code 0 when the command ran (even if verification failed; `verdict` says so),
   1 on an infrastructure error, 2 on bad CLI usage.
 
