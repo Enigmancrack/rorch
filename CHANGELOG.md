@@ -1,0 +1,50 @@
+# Changelog
+
+All notable changes to this project are documented here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
+[Semantic Versioning](https://semver.org/).
+
+## [2.0.1] — 2026-12-04
+
+### Fixed
+
+- The HTTP brain retries a retryable answer (5xx, 408, 429) twice with backoff (400 ms,
+  800 ms, capped at 2 s) before failing over, so one transient proxy 502 no longer kills a
+  run at the planning phase.
+
+### Changed
+
+- The public tree is self-contained: no legacy `ORCH_*` variables, no v1 config/data
+  directory fallbacks, no hard-coded model preference list.
+- Added `AGENTS.md` and `docs/handoff.md` so an AI agent can pick the repository up without
+  a briefing.
+
+## [2.0.0] — 2026-12-04
+
+First public release of `rorch`, the Rust rewrite of the earlier Python/LangGraph prototype.
+
+### Added
+
+- Single static binary (`rorch`) with no interpreter or venv; direct HTTP transport to the
+  OpenCode server (`/api/session`, `/api/session/{id}/prompt`, `…/interrupt`, `…/export`).
+- Real deadlines: `time.idle` polling with `[run] task_timeout` (default 1800 s) and an
+  actual `interrupt`, replacing the 360 s `wait` cap of the prototype.
+- Row-level SQLite state (`runs`, `tasks`, `results`, `events`) checkpointed per wave, so
+  `rorch resume` never re-dispatches a worker that already finished.
+- tokio `JoinSet` + `Semaphore` + `CancellationToken` instead of a thread pool.
+- Agent message bus (`rorch bus ask|inbox|log`) over SQLite: question, answer, note, handoff.
+- Worker sessions stay visible in the TUI (`keep_children = true`); `rorch prune` deletes
+  finished `[rorch]` sessions older than `retention_days`.
+- `rorch audit <path>` three-task audit, `graph`, `explain`, `models`, `doctor --deep`.
+- Full English CLI and documentation, 25 tests, CI gate (fmt, clippy `-D warnings`, test).
+
+### Changed
+
+- Binary, crate and configuration are named `rorch`; paths default to `~/.config/rorch` and
+  `~/.local/share/rorch`.
+- Environment variables use `RORCH_*`.
+
+### Compatibility
+
+- Fresh installs only: config `~/.config/rorch/config.toml`, state
+  `~/.local/share/rorch/*.sqlite`, environment `RORCH_*`.

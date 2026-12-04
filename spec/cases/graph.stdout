@@ -1,0 +1,12 @@
+flowchart TD
+  START([start]) --> plan
+  plan --> dispatch
+  dispatch -->|Send| worker
+  worker --> join
+  join --> relay
+  relay --> dispatch
+  dispatch -->|empty batch| synthesize
+  synthesize --> verify
+  verify -->|pass| END([end])
+  verify -->|fail, rounds left| replan
+  replan --> plan

@@ -1,0 +1,25 @@
+{
+  "schema": "rust-anything/spec-approved@1",
+  "cases": {
+    "bus_help": {
+      "hash": "84782047c2407129cce111fa918bdfa0275b2781a82d7b0cd7d69fac405597bd",
+      "at": "2026-12-03T23:25:18Z"
+    },
+    "graph": {
+      "hash": "df7e97706e3790fb7dd92b184213b34049e5c43d35adaff3457e6a082230a07a",
+      "at": "2026-12-03T23:25:18Z"
+    },
+    "help": {
+      "hash": "ff772f9992c5fed16c450b6acc6441d41c72e989562d0266e091d7e7a71e6976",
+      "at": "2026-12-03T23:25:18Z"
+    },
+    "unknown": {
+      "hash": "0233d773803bedba94781bb404f42df8252cd45f24d26aa37a44f60ca2b78c8f",
+      "at": "2026-12-03T23:25:18Z"
+    },
+    "version": {
+      "hash": "e3d7724cfa161c2996e4ad2eb199781e79a31d9bf68ecdd99964d976b548dbd4",
+      "at": "2026-12-04T07:20:21Z"
+    }
+  }
+}

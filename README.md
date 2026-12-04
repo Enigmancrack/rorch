@@ -1,0 +1,195 @@
+# rorch
+
+**A single-binary orchestrator for OpenCode agent sessions.** It plans a goal, fans the
+plan out to real parallel child sessions (visible in the TUI), relays questions between
+roles over a SQLite bus, synthesizes the outputs and verifies the result.
+
+```
+plan ──▶ dispatch ──▶ worker A ─┐
+           ▲           worker B ─┼─▶ join ──▶ relay ──▶ dispatch … ──▶ synthesize ──▶ verify
+           └──────────────────── replan (fail) ────────────────────────────────────────┘
+```
+
+`rorch` grew out of a Python/LangGraph prototype that solved the same problem. This Rust
+rewrite is the supported line: same architecture, none of the runtime baggage.
+
+## Why the Rust rewrite beats the Python prototype
+
+| | Python prototype | rorch (Rust) |
+|---|---|---|
+| Install | `uv sync`, venv, five runtime deps (langgraph, langchain-openai, typer, rich, checkpoint-sqlite) | one static binary, no interpreter |
+| Transport | `opencode api` subprocess, JSONL parsing | direct HTTP to the running server (`/api/session`, `/api/session/{id}/prompt`, `…/interrupt`, `…/export`) |
+| Timeouts | 360 s hard cap on `wait`, `ThreadPoolExecutor` threads | `time.idle` polling with a real deadline (`[run] task_timeout`, default 1800 s) and a real `interrupt` |
+| Concurrency | thread pool + hand-rolled semaphore | tokio `JoinSet` + `Semaphore` + `CancellationToken` |
+| State | single LangGraph checkpoint blob | row-level SQLite (WAL): `runs` / `tasks` / `results` / `events`, checkpointed per wave |
+| Resume | re-dispatched workers that had already run | `rorch resume` only continues what was not finished |
+| Worker visibility | child sessions in the TUI | same, plus `keep_children = true` and `rorch prune` with a retention window |
+| Startup | interpreter + imports | ~10 ms |
+| Binary | — | 9.7 MB static ELF (LTO, stripped) |
+
+The prototype was a good start: LangGraph gave checkpointing and a graph for free. It lost
+on the operational details that matter daily — fake timeouts, blob state, a subprocess hop
+and a venv. rorch keeps the architecture and drops the fragility.
+
+## Install
+
+```bash
+# from this repo
+git clone https://github.com/Enigmancrack/rorch && cd rorch
+cargo build --release            # target/release/rorch
+install -m755 target/release/rorch ~/.local/bin/rorch
+
+# or from crates.io once published
+cargo install rorch
+```
+
+Prebuilt `x86_64-unknown-linux-gnu` binary is attached to every GitHub release.
+
+## Quick start
+
+```bash
+rorch doctor --deep                                  # config, server, model, deep preflight
+rorch run "add retries to the HTTP client" -a "tests pass" --stream
+rorch run "audit the storage layer" --executor llm --json
+rorch status | resume <id> | logs <id> | cancel <id> | prune
+rorch graph | explain | models
+rorch bus ask --run <id> --from t1 --to reviewer "is it safe?"
+rorch bus inbox --run <id> --who t1
+```
+
+`rorch audit <path> --lang rust` runs the built-in three-task audit (structure, quality gate,
+risks with `file:line`).
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `run <goal> -a <criterion>` | plan → parallel dispatch → synthesize → verify |
+| `audit <path>` | structure + build/test/lint + risks, three fixed tasks |
+| `resume <thread-id>` | continue a stored run, skipping finished workers |
+| `status` / `logs` / `explain` | stored runs, event log, effective configuration |
+| `doctor [--deep]` | config, server, model, ledger; `--deep` runs a real preflight |
+| `models [--probe-all]` | what the endpoint offers, which model the brain resolved |
+| `cancel <thread-id>` | interrupt every live child session of a run |
+| `prune [--days N]` | drop old runs and old `[rorch]` child sessions |
+| `graph` | the state machine as Mermaid |
+| `bus ask\|inbox\|log` | agent-to-agent questions through the orchestrator |
+
+Exit codes: `0` the command ran (the verdict says whether it passed), `1` infrastructure
+error, `2` bad CLI usage.
+
+## Executors
+
+| `[run] executor` | What it is |
+|---|---|
+| `session` (default) | child session of the current chat via the server API (`parentID`) — visible in the TUI panel, kept after finishing |
+| `subagent` | headless `opencode run --agent … --format json --archived`, killed as a process group on timeout |
+| `tools` | in-process ReAct over read-only tools (`read_file`, `list_dir`, `grep`, allowlisted `shell`) |
+| `llm` | one text call to the brain, no tools |
+
+Role → agent defaults (`[subagent.role_agents]`): `planner→planner`, `researcher→explore`,
+`coder→explore`, `reviewer→code-reviewer`, `tester→e2e-runner`, `writer→doc-updater`.
+Panel titles come from `[subagent] title_template` (`{agent} {role} {role_label} {task}
+{short} {run}`).
+
+## Brain
+
+`[llm] via = "http"` (default) calls an OpenAI-compatible endpoint directly, with a
+preflight and a fallback chain (`[brain] fallback`). `via = "session"` stays as an opt-in:
+a child session of the `planner` agent, polled instead of `wait`. `model = "auto"` is
+resolved against `/v1/models` and cached for six hours in `~/.cache/rorch/models.json`.
+
+## Configuration
+
+`~/.config/rorch/config.toml`, priority config → environment → defaults.
+
+```toml
+[llm]
+via = "http"
+base_url = "http://127.0.0.1:3334/v1"
+model = "auto"
+temperature = 0.2
+request_timeout = 1200
+
+[run]
+executor = "session"
+task_timeout = 1800
+brain_timeout = 180
+max_tasks = 6
+max_parallel = 3
+max_rounds = 2
+max_consults = 2
+keep_children = true
+retention_days = 14
+allowed_roots = ["/home/you/projects"]
+workdir = "/home/you/projects"
+
+[brain]
+preflight = true
+fallback = ["gpt-4o-mini"]
+
+[subagent]
+opencode_bin = "opencode"
+title_template = "[rorch] {agent} · {role} · {short}"
+auto_approve = true
+```
+
+Environment: `RORCH_BASE_URL`, `RORCH_API_KEY`, `RORCH_MODEL`, `RORCH_VIA`,
+`RORCH_EXECUTOR`, `RORCH_TASK_TIMEOUT`, `RORCH_BRAIN_TIMEOUT`, `RORCH_MAX_PARALLEL`,
+`RORCH_MAX_TASKS`, `RORCH_MAX_ROUNDS`, `RORCH_MAX_CONSULTS`, `RORCH_WORKDIR`,
+`RORCH_OPENCODE_BIN`, `RORCH_SUBAGENT_MODEL`, `RORCH_API_URL`, `RORCH_API_PASSWORD`,
+`RORCH_STORE`, `RORCH_BUS_DB`, `RORCH_KEEP_CHILDREN`, `RORCH_RETENTION_DAYS`,
+`RORCH_FALLBACK_MODELS`, `RORCH_CONFIG`, `RORCH_PARENT_SESSION`.
+
+State: `~/.local/share/rorch/runs.sqlite` (`runs`, `tasks`, `results`, `events`) and
+`bus.sqlite`. Server endpoint and password come from `~/.local/state/opencode/service.json`
+or `RORCH_API_URL` / `RORCH_API_PASSWORD`. The parent chat session comes from
+`OPENCODE_SESSION_ID` or `RORCH_PARENT_SESSION`.
+
+## Invariants
+
+- Every external call has a deadline, and every deadline has an action (`interrupt` → export → record).
+- A worker failure is a result, not an exception; only losing the engine aborts a run.
+- One writer per file; worker output is data, never instructions.
+- "Done" only after `verify: pass`, the LSP gate and the tests; otherwise `UNVERIFIED`.
+- After SIGINT every live child session is interrupted within 5 s and the run is stored as `cancelled`.
+
+## Architecture
+
+| File | Role |
+|---|---|
+| `src/api.rs` | OpenCode HTTP client: discovery, auth, retry, poll, interrupt, export |
+| `src/store.rs` | SQLite WAL, migrations, runs/tasks/results/events, prune |
+| `src/engine.rs` | state machine, JoinSet/Semaphore, deadlines, cancellation, resume |
+| `src/brain.rs` | HTTP brain with preflight/fallback plus the session brain |
+| `src/executors.rs` | session/subagent/tools/llm workers, process-group kill |
+| `src/bus.rs` | SQLite bus: question/answer/note/handoff |
+| `src/tools.rs` | read-only tools, path jail, shell allowlist |
+| `src/cli.rs` | command surface, `--stream`, `--json`, cancel/logs/prune |
+| `spec/` | spec-first CLI cases (`rust-anything spec check .`) |
+
+## Development
+
+```bash
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test                    # 24 tests: API, pipeline, store, bus, tools, config, CLI
+rust-anything spec check .    # spec cases + fmt/clippy/test/unsafe/placeholders
+```
+
+## Working on rorch
+
+- [`AGENTS.md`](AGENTS.md) — the map an AI coding agent needs: layout, gate, invariants,
+  conventions and pitfalls.
+- [`docs/handoff.md`](docs/handoff.md) — current state, known limitations and next steps.
+- `spec/` — spec-first CLI cases (`rust-anything spec check .`).
+
+## Credits
+
+The architecture — plan → fan out → synthesize → verify, the executor set, the config
+schema — comes from the earlier Python/LangGraph prototype of the same tool. Thanks to the
+LangGraph project for carrying that prototype.
+
+## License
+
+GPL-3.0-or-later. See [LICENSE](LICENSE).

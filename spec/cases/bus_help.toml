@@ -1,0 +1,4 @@
+bin.name = "rorch"
+args = ["bus", "--help"]
+status.code = 0
+fs.sandbox = true

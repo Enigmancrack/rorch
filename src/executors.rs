@@ -1,0 +1,463 @@
+//! Executors: how one task is actually carried out.
+//!
+//! `session` (default) creates a real child session through the server API, so it is
+//! visible in the TUI panel; `subagent` runs `opencode run --format json` headless;
+//! `tools` is a small read-only ReAct loop; `llm` is one text call.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use async_trait::async_trait;
+use serde_json::{Value, json};
+use tokio::sync::Mutex;
+
+use crate::api::Api;
+use crate::brain::Brain;
+use crate::bus::Bus;
+use crate::config::Config;
+use crate::model::{RunState, Task, TaskResult};
+use crate::tools;
+
+const ROLE_BRIEFS: [(&str, &str); 6] = [
+    (
+        "planner",
+        "You decompose work into concrete, ordered steps. Output only what the step needs.",
+    ),
+    (
+        "researcher",
+        "You gather and condense facts. Mark uncertainty instead of guessing.",
+    ),
+    (
+        "coder",
+        "You write minimal, runnable code or patches. No placeholders, no TODOs.",
+    ),
+    (
+        "reviewer",
+        "You find defects, risks and regressions. Rank by severity, no style noise.",
+    ),
+    (
+        "tester",
+        "You define and run checks that can fail. Report exact commands and outcomes.",
+    ),
+    (
+        "writer",
+        "You produce the final prose/artifact, self-contained and precise.",
+    ),
+];
+
+#[async_trait]
+pub trait Worker: Send + Sync {
+    async fn run(&self, task: &Task, state: &RunState) -> TaskResult;
+}
+
+pub type LiveSessions = Arc<Mutex<HashSet<String>>>;
+
+pub struct RealWorker {
+    cfg: Config,
+    api: Arc<Api>,
+    brain: Arc<dyn Brain>,
+    bus: Arc<Bus>,
+    live: LiveSessions,
+}
+
+impl RealWorker {
+    pub fn new(
+        cfg: Config,
+        api: Arc<Api>,
+        brain: Arc<dyn Brain>,
+        bus: Arc<Bus>,
+        live: LiveSessions,
+    ) -> Self {
+        Self {
+            cfg,
+            api,
+            brain,
+            bus,
+            live,
+        }
+    }
+
+    fn error(&self, task: &Task, state: &RunState, message: impl Into<String>) -> TaskResult {
+        TaskResult {
+            task_id: task.id.clone(),
+            role: task.role.clone(),
+            output: message.into(),
+            ok: false,
+            round: state.round,
+            ..Default::default()
+        }
+    }
+
+    async fn brief(&self, task: &Task, state: &RunState) -> String {
+        let done: std::collections::HashMap<&str, &TaskResult> = state
+            .results
+            .iter()
+            .map(|r| (r.task_id.as_str(), r))
+            .collect();
+        let upstream: Vec<String> = task
+            .depends_on
+            .iter()
+            .filter_map(|dep| {
+                done.get(dep.as_str()).map(|result| {
+                    let head: String = result.output.chars().take(1200).collect();
+                    format!("[{dep}] {head}")
+                })
+            })
+            .collect();
+        let upstream = if upstream.is_empty() {
+            "(none)".to_string()
+        } else {
+            upstream.join("\n")
+        };
+        let inbox = self
+            .bus
+            .consume(&task.id)
+            .await
+            .map(|messages| {
+                if messages.is_empty() {
+                    "(empty)".to_string()
+                } else {
+                    messages
+                        .iter()
+                        .map(|m| format!("- {}", m.line()))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                }
+            })
+            .unwrap_or_else(|_| "(unavailable)".to_string());
+        let role_brief = ROLE_BRIEFS
+            .iter()
+            .find(|(role, _)| *role == task.role)
+            .map(|(_, brief)| *brief)
+            .unwrap_or(ROLE_BRIEFS[0].1);
+        let run_id = &state.run_id;
+        format!(
+            "You are one worker in an orchestrated run. Role: {}.\n{}\n\n\
+             GOAL: {}\n\nYOUR TASK ({}): {}\n\nKnown upstream results:\n{}\n\n\
+             Messages for you (from other agents):\n{}\n\n\
+             CONTRACT:\n\
+             - Your final message is the deliverable; nobody sees your reasoning.\n\
+             - Use absolute paths. Long output goes to a file — return the path plus a short summary.\n\
+             - Back every finding with path:line or the command and its output; anything you did not \
+             see pass is UNVERIFIED.\n\
+             - Stay inside the task. Do not touch files the task does not name.\n\
+             - Memory: `memory_context` when the task touches past work; store a durable outcome \
+             with `remember(type=\"run\", run=\"{run_id}\", ...)` only when the task asks for it.\n\
+             - Ambiguity you cannot resolve: report it and stop. Do not guess.\n\n\
+             COMMUNICATION: you never contact another agent directly. If you need something only \
+             another role can answer, ask through the orchestrator and you will be re-run once with \
+             the reply in your inbox:\n  \
+             orch bus ask --run {run_id} --from {} --to <planner|researcher|coder|reviewer|tester|writer> \"<question>\"\n\n\
+             Return the work product only. No preamble, no restating the task.",
+            task.role, role_brief, state.goal, task.id, task.brief, upstream, inbox, task.id,
+        )
+    }
+
+    async fn run_session(&self, task: &Task, state: &RunState) -> TaskResult {
+        let parent = self.cfg.parent_session();
+        if parent.is_empty() {
+            return self.run_subagent(task, state).await;
+        }
+        let agent = self.cfg.agent_for(&task.role);
+        let title = self
+            .cfg
+            .title_for(&agent, &task.role, &task.id, &task.brief, &state.run_id);
+        let prompt = self.brief(task, state).await;
+        let started = now_ms();
+        let session = match self.api.create_session(&parent, &title, &agent, None).await {
+            Ok(session) => session,
+            Err(err) => {
+                return self.error(task, state, format!("session create failed: {err}"));
+            }
+        };
+        self.live.lock().await.insert(session.clone());
+        if let Err(err) = self.api.prompt(&session, &prompt).await {
+            self.live.lock().await.remove(&session);
+            return self.error(
+                task,
+                state,
+                format!("session prompt failed ({session}): {err}"),
+            );
+        }
+        let timeout = Duration::from_secs(self.cfg.task_timeout);
+        let info = match self.api.wait_idle(&session, started, timeout).await {
+            Ok(info) => info,
+            Err(err) => {
+                let _ = self.api.interrupt(&session).await;
+                self.live.lock().await.remove(&session);
+                let _ = self.api.export(&session).await;
+                return self.error(
+                    task,
+                    state,
+                    format!(
+                        "session timeout after {}s (agent {agent}, {session}): {err}",
+                        self.cfg.task_timeout
+                    ),
+                );
+            }
+        };
+        let (text, tokens, cost) = match self.api.export_text(&session).await {
+            Ok(export) => export,
+            Err(err) => {
+                self.live.lock().await.remove(&session);
+                return self.error(
+                    task,
+                    state,
+                    format!("session export failed ({session}): {err}"),
+                );
+            }
+        };
+        self.live.lock().await.remove(&session);
+        if !self.cfg.keep_children {
+            let _ = self.api.delete_session(&session).await;
+        }
+        let outcome = info.outcome.unwrap_or_else(|| "unknown".into());
+        let ok = outcome == "succeeded" && !text.trim().is_empty();
+        TaskResult {
+            task_id: task.id.clone(),
+            role: task.role.clone(),
+            output: format!(
+                "[session {session} · agent {agent} · outcome {outcome} · out_tokens {tokens} · cost {cost}]\n{}",
+                if text.trim().is_empty() {
+                    "(no text output)"
+                } else {
+                    &text
+                }
+            ),
+            ok,
+            round: state.round,
+            session_id: Some(session),
+            cost,
+            tokens,
+        }
+    }
+
+    async fn run_subagent(&self, task: &Task, state: &RunState) -> TaskResult {
+        let agent = self.cfg.agent_for(&task.role);
+        let brief = self.brief(task, state).await;
+        let mut cmd = tokio::process::Command::new(&self.cfg.opencode_bin);
+        cmd.arg("run")
+            .arg("--agent")
+            .arg(&agent)
+            .arg("--format")
+            .arg("json")
+            .arg("--archived");
+        if self.cfg.auto_approve {
+            cmd.arg("--auto");
+        }
+        if !self.cfg.subagent_model.is_empty() {
+            cmd.arg("--model").arg(&self.cfg.subagent_model);
+        }
+        cmd.arg(&brief)
+            .current_dir(&self.cfg.workdir)
+            .kill_on_drop(true)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        #[cfg(unix)]
+        cmd.process_group(0);
+
+        let child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(err) => {
+                return self.error(
+                    task,
+                    state,
+                    format!("subagent spawn failed ({}): {err}", self.cfg.opencode_bin),
+                );
+            }
+        };
+        let pid = child.id();
+        let timeout = Duration::from_secs(self.cfg.task_timeout);
+        let output = match tokio::time::timeout(timeout, child.wait_with_output()).await {
+            Ok(Ok(output)) => output,
+            Ok(Err(err)) => {
+                return self.error(
+                    task,
+                    state,
+                    format!("subagent failed (agent {agent}): {err}"),
+                );
+            }
+            Err(_) => {
+                kill_group(pid);
+                return self.error(
+                    task,
+                    state,
+                    format!(
+                        "subagent timeout after {}s (agent {agent})",
+                        self.cfg.task_timeout
+                    ),
+                );
+            }
+        };
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+        let (mut text, cost, tokens) = parse_jsonl(&stdout);
+        if text.trim().is_empty() {
+            text = if stderr.trim().is_empty() {
+                stdout.chars().take(4000).collect()
+            } else {
+                stderr.chars().take(4000).collect()
+            };
+        }
+        let ok = output.status.success() && !text.trim().is_empty();
+        TaskResult {
+            task_id: task.id.clone(),
+            role: task.role.clone(),
+            output: format!("[agent {agent} · cost {cost} · out_tokens {tokens}]\n{text}"),
+            ok,
+            round: state.round,
+            cost,
+            tokens,
+            ..Default::default()
+        }
+    }
+
+    async fn run_llm(&self, task: &Task, state: &RunState) -> TaskResult {
+        let brief = self.brief(task, state).await;
+        match self.brain.ask(&brief).await {
+            Ok(text) => TaskResult {
+                task_id: task.id.clone(),
+                role: task.role.clone(),
+                output: text,
+                ok: true,
+                round: state.round,
+                ..Default::default()
+            },
+            Err(err) => self.error(task, state, format!("llm error: {err}")),
+        }
+    }
+
+    async fn run_tools(&self, task: &Task, state: &RunState) -> TaskResult {
+        let brief = self.brief(task, state).await;
+        let specs = tools::tool_specs();
+        let mut messages = vec![
+            json!({"role":"system","content":"Use the read-only tools to inspect the workspace before answering."}),
+            json!({"role":"user","content":brief}),
+        ];
+        let roots = self.cfg.allowed_roots.clone();
+        let mut last_text = String::new();
+        for _ in 0..self.cfg.max_steps.max(1) {
+            let reply = match self.brain.chat(&messages, Some(&specs)).await {
+                Ok(reply) => reply,
+                Err(err) => return self.error(task, state, format!("tools error: {err}")),
+            };
+            last_text = reply.text.clone();
+            if reply.tool_calls.is_empty() {
+                return TaskResult {
+                    task_id: task.id.clone(),
+                    role: task.role.clone(),
+                    output: reply.text,
+                    ok: true,
+                    round: state.round,
+                    ..Default::default()
+                };
+            }
+            let calls: Vec<Value> = reply
+                .tool_calls
+                .iter()
+                .map(|call| {
+                    json!({
+                        "id": call.id,
+                        "type": "function",
+                        "function": {"name": call.name, "arguments": call.args.to_string()}
+                    })
+                })
+                .collect();
+            messages.push(json!({
+                "role": "assistant",
+                "content": reply.text,
+                "tool_calls": calls
+            }));
+            for call in &reply.tool_calls {
+                let output = match tools::call_tool(&call.name, &call.args, &roots).await {
+                    Ok(output) => output,
+                    Err(err) => format!("TOOL ERROR: {err}"),
+                };
+                messages.push(json!({
+                    "role": "tool",
+                    "tool_call_id": call.id,
+                    "content": output.chars().take(8000).collect::<String>()
+                }));
+            }
+        }
+        TaskResult {
+            task_id: task.id.clone(),
+            role: task.role.clone(),
+            output: last_text,
+            ok: false,
+            round: state.round,
+            ..Default::default()
+        }
+    }
+}
+
+#[async_trait]
+impl Worker for RealWorker {
+    async fn run(&self, task: &Task, state: &RunState) -> TaskResult {
+        match self.cfg.executor.as_str() {
+            "session" => self.run_session(task, state).await,
+            "subagent" => self.run_subagent(task, state).await,
+            "llm" => self.run_llm(task, state).await,
+            "tools" => self.run_tools(task, state).await,
+            other => self.error(task, state, format!("unknown executor: {other}")),
+        }
+    }
+}
+
+fn parse_jsonl(stdout: &str) -> (String, f64, i64) {
+    let mut texts: Vec<String> = Vec::new();
+    let mut cost = 0.0f64;
+    let mut tokens = 0i64;
+    for line in stdout.lines() {
+        let line = line.trim();
+        if !line.starts_with('{') {
+            continue;
+        }
+        let Ok(event) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let part = event.get("part").cloned().unwrap_or(Value::Null);
+        match event.get("type").and_then(Value::as_str) {
+            Some("text") => {
+                if let Some(text) = part.get("text").and_then(Value::as_str) {
+                    texts.push(text.to_string());
+                }
+            }
+            Some("step_finish") => {
+                cost += part.get("cost").and_then(Value::as_f64).unwrap_or(0.0);
+                tokens += part
+                    .get("tokens")
+                    .and_then(|t| t.get("output"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+            }
+            _ => {}
+        }
+    }
+    (
+        texts.join("\n\n").trim().to_string(),
+        (cost * 10000.0).round() / 10000.0,
+        tokens,
+    )
+}
+
+fn kill_group(pid: Option<u32>) {
+    #[cfg(unix)]
+    if let Some(pid) = pid {
+        // SAFETY: `pid` is the direct child we spawned with `process_group(0)`;
+        // the negated pid addresses only that child's process group, and the
+        // call has no memory-safety preconditions.
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGKILL);
+        }
+    }
+    let _ = pid;
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}

@@ -1,0 +1,621 @@
+//! Durable state: runs, tasks, results, events. One writer, WAL, no blob checkpoints.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+use rusqlite::{OptionalExtension, params};
+use tokio_rusqlite::Connection;
+
+use crate::model::{RunState, Task, TaskResult};
+
+const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS runs (
+    id TEXT PRIMARY KEY,
+    goal TEXT NOT NULL,
+    acceptance TEXT NOT NULL DEFAULT '[]',
+    phase TEXT NOT NULL DEFAULT 'new',
+    verdict TEXT,
+    rounds INTEGER NOT NULL DEFAULT 0,
+    round INTEGER NOT NULL DEFAULT 0,
+    consults INTEGER NOT NULL DEFAULT 0,
+    synthesis TEXT NOT NULL DEFAULT '',
+    error TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS tasks (
+    run_id TEXT NOT NULL,
+    round INTEGER NOT NULL,
+    id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    brief TEXT NOT NULL,
+    depends_on TEXT NOT NULL DEFAULT '[]',
+    kind TEXT NOT NULL DEFAULT 'work',
+    reply_to TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending',
+    session_id TEXT,
+    PRIMARY KEY (run_id, round, id)
+);
+CREATE TABLE IF NOT EXISTS results (
+    run_id TEXT NOT NULL,
+    round INTEGER NOT NULL,
+    task_id TEXT NOT NULL,
+    attempt INTEGER NOT NULL DEFAULT 0,
+    role TEXT NOT NULL,
+    ok INTEGER NOT NULL,
+    output TEXT NOT NULL,
+    session_id TEXT,
+    cost REAL NOT NULL DEFAULT 0,
+    tokens INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (run_id, round, task_id, attempt)
+);
+CREATE TABLE IF NOT EXISTS events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    ts INTEGER NOT NULL,
+    phase TEXT NOT NULL,
+    level TEXT NOT NULL DEFAULT 'info',
+    task_id TEXT,
+    message TEXT NOT NULL,
+    data TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_events_run ON events(run_id, id);
+CREATE INDEX IF NOT EXISTS idx_tasks_run ON tasks(run_id, round, status);
+PRAGMA user_version = 1;
+"#;
+
+#[derive(Debug, Clone)]
+pub struct RunMeta {
+    pub id: String,
+    pub phase: String,
+    pub verdict: Option<String>,
+    pub rounds: u32,
+    pub error: Option<String>,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct RunRecord {
+    pub state: RunState,
+    pub phase: String,
+    pub error: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct Store {
+    conn: Arc<Connection>,
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn ensure_column(
+    conn: &rusqlite::Connection,
+    table: &str,
+    column: &str,
+    definition: &str,
+) -> rusqlite::Result<()> {
+    let exists: bool = conn
+        .prepare(&format!("PRAGMA table_info({table})"))?
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<String>>>()?
+        .iter()
+        .any(|name| name == column);
+    if !exists {
+        conn.execute_batch(&format!(
+            "ALTER TABLE {table} ADD COLUMN {column} {definition}"
+        ))?;
+    }
+    Ok(())
+}
+
+impl Store {
+    pub async fn open(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("create {}", parent.display()))?;
+        }
+        let conn = Connection::open(path)
+            .await
+            .with_context(|| format!("open {}", path.display()))?;
+        conn.call(|c| {
+            c.busy_timeout(std::time::Duration::from_millis(5000))?;
+            c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
+            c.execute_batch(SCHEMA)?;
+            ensure_column(c, "runs", "round", "INTEGER NOT NULL DEFAULT 0")?;
+            ensure_column(c, "runs", "synthesis", "TEXT NOT NULL DEFAULT ''")?;
+            Ok::<(), rusqlite::Error>(())
+        })
+        .await
+        .context("init schema")?;
+        Ok(Self {
+            conn: Arc::new(conn),
+        })
+    }
+
+    pub async fn in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory().await?;
+        conn.call(|c| {
+            c.execute_batch(SCHEMA)?;
+            Ok::<(), rusqlite::Error>(())
+        })
+        .await?;
+        Ok(Self {
+            conn: Arc::new(conn),
+        })
+    }
+
+    pub async fn upsert_run(&self, id: &str, goal: &str, acceptance: &[String]) -> Result<()> {
+        let acceptance = serde_json::to_string(acceptance)?;
+        let id = id.to_string();
+        let goal = goal.to_string();
+        self.conn
+            .call(move |c| {
+                let now = now_ms();
+                c.execute(
+                    "INSERT INTO runs (id, goal, acceptance, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?4)
+                     ON CONFLICT(id) DO UPDATE SET updated_at=?4",
+                    params![id, goal, acceptance, now],
+                )?;
+                Ok::<(), rusqlite::Error>(())
+            })
+            .await?;
+        Ok(())
+    }
+
+    pub async fn set_phase(&self, run: &str, phase: &str) -> Result<()> {
+        let run = run.to_string();
+        let phase = phase.to_string();
+        self.conn
+            .call(move |c| {
+                c.execute(
+                    "UPDATE runs SET phase=?2, updated_at=?3 WHERE id=?1",
+                    params![run, phase, now_ms()],
+                )?;
+                Ok::<(), rusqlite::Error>(())
+            })
+            .await?;
+        Ok(())
+    }
+
+    pub async fn set_outcome(
+        &self,
+        run: &str,
+        verdict: Option<&str>,
+        rounds: u32,
+        consults: u32,
+        error: Option<&str>,
+    ) -> Result<()> {
+        let run = run.to_string();
+        let verdict = verdict.map(str::to_string);
+        let error = error.map(str::to_string);
+        self.conn
+            .call(move |c| {
+                c.execute(
+                    "UPDATE runs SET verdict=?2, rounds=?3, consults=?4, error=?5, updated_at=?6 WHERE id=?1",
+                    params![run, verdict, rounds, consults, error, now_ms()],
+                )?;
+                Ok::<(), rusqlite::Error>(())
+            })
+            .await?;
+        Ok(())
+    }
+
+    pub async fn set_consults(&self, run: &str, consults: u32) -> Result<()> {
+        let run = run.to_string();
+        self.conn
+            .call(move |c| {
+                c.execute(
+                    "UPDATE runs SET consults=?2, updated_at=?3 WHERE id=?1",
+                    params![run, consults, now_ms()],
+                )?;
+                Ok::<(), rusqlite::Error>(())
+            })
+            .await?;
+        Ok(())
+    }
+
+    pub async fn set_round(&self, run: &str, round: u32) -> Result<()> {
+        let run = run.to_string();
+        self.conn
+            .call(move |c| {
+                c.execute(
+                    "UPDATE runs SET round=?2, updated_at=?3 WHERE id=?1",
+                    params![run, round, now_ms()],
+                )?;
+                Ok::<(), rusqlite::Error>(())
+            })
+            .await?;
+        Ok(())
+    }
+
+    pub async fn set_synthesis(&self, run: &str, synthesis: &str) -> Result<()> {
+        let run = run.to_string();
+        let synthesis = synthesis.to_string();
+        self.conn
+            .call(move |c| {
+                c.execute(
+                    "UPDATE runs SET synthesis=?2, updated_at=?3 WHERE id=?1",
+                    params![run, synthesis, now_ms()],
+                )?;
+                Ok::<(), rusqlite::Error>(())
+            })
+            .await?;
+        Ok(())
+    }
+
+    pub async fn save_tasks(&self, run: &str, round: u32, tasks: &[Task]) -> Result<()> {
+        let run = run.to_string();
+        let tasks = tasks.to_vec();
+        self.conn
+            .call(move |c| {
+                let tx = c.transaction()?;
+                tx.execute(
+                    "DELETE FROM tasks WHERE run_id=?1 AND round=?2",
+                    params![run, round],
+                )?;
+                for task in &tasks {
+                    tx.execute(
+                        "INSERT INTO tasks (run_id, round, id, role, brief, depends_on, kind, reply_to, status)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending')",
+                        params![
+                            run,
+                            round,
+                            task.id,
+                            task.role,
+                            task.brief,
+                            serde_json::to_string(&task.depends_on).unwrap_or_else(|_| "[]".into()),
+                            task.kind,
+                            task.reply_to
+                        ],
+                    )?;
+                }
+                tx.commit()?;
+                Ok::<(), rusqlite::Error>(())
+            })
+            .await?;
+        Ok(())
+    }
+
+    pub async fn add_task(&self, run: &str, round: u32, task: &Task) -> Result<()> {
+        let run = run.to_string();
+        let task = task.clone();
+        self.conn
+            .call(move |c| {
+                c.execute(
+                    "INSERT OR REPLACE INTO tasks (run_id, round, id, role, brief, depends_on, kind, reply_to, status)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending')",
+                    params![
+                        run,
+                        round,
+                        task.id,
+                        task.role,
+                        task.brief,
+                        serde_json::to_string(&task.depends_on).unwrap_or_else(|_| "[]".into()),
+                        task.kind,
+                        task.reply_to
+                    ],
+                )?;
+                Ok::<(), rusqlite::Error>(())
+            })
+            .await?;
+        Ok(())
+    }
+
+    pub async fn set_task_status(
+        &self,
+        run: &str,
+        round: u32,
+        id: &str,
+        status: &str,
+        session: Option<&str>,
+    ) -> Result<()> {
+        let run = run.to_string();
+        let id = id.to_string();
+        let status = status.to_string();
+        let session = session.map(str::to_string);
+        self.conn
+            .call(move |c| {
+                c.execute(
+                    "UPDATE tasks SET status=?4, session_id=COALESCE(?5, session_id)
+                     WHERE run_id=?1 AND round=?2 AND id=?3",
+                    params![run, round, id, status, session],
+                )?;
+                Ok::<(), rusqlite::Error>(())
+            })
+            .await?;
+        Ok(())
+    }
+
+    pub async fn save_result(&self, run: &str, result: &TaskResult) -> Result<()> {
+        let run = run.to_string();
+        let r = result.clone();
+        self.conn
+            .call(move |c| {
+                c.execute(
+                    "INSERT INTO results (run_id, round, task_id, attempt, role, ok, output, session_id, cost, tokens, created_at)
+                     VALUES (?1, ?2, ?3,
+                       (SELECT COALESCE(MAX(attempt)+1, 0) FROM results WHERE run_id=?1 AND round=?2 AND task_id=?3),
+                       ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                    params![
+                        run,
+                        r.round,
+                        r.task_id,
+                        r.role,
+                        r.ok as i64,
+                        r.output,
+                        r.session_id,
+                        r.cost,
+                        r.tokens,
+                        now_ms()
+                    ],
+                )?;
+                Ok::<(), rusqlite::Error>(())
+            })
+            .await?;
+        Ok(())
+    }
+
+    pub async fn load_run(&self, run: &str) -> Result<Option<RunRecord>> {
+        let run_key = run.to_string();
+        let row = self
+            .conn
+            .call(move |c| {
+                let row = c
+                    .query_row(
+                        "SELECT goal, acceptance, phase, verdict, rounds, round, consults, synthesis, error
+                         FROM runs WHERE id=?1",
+                        params![run_key],
+                        |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, String>(2)?,
+                                r.get::<_, Option<String>>(3)?,
+                                r.get::<_, u32>(4)?,
+                                r.get::<_, u32>(5)?,
+                                r.get::<_, u32>(6)?,
+                                r.get::<_, String>(7)?,
+                                r.get::<_, Option<String>>(8)?,
+                            ))
+                        },
+                    )
+                    .optional()?;
+                Ok::<_, rusqlite::Error>(row)
+            })
+            .await?;
+        let Some((goal, acceptance, phase, verdict, rounds, round, consults, synthesis, error)) =
+            row
+        else {
+            return Ok(None);
+        };
+        let mut state = RunState::new(
+            run,
+            goal,
+            serde_json::from_str(&acceptance).unwrap_or_default(),
+        );
+        state.verdict = verdict;
+        state.rounds = rounds;
+        state.round = round;
+        state.consults = consults;
+        state.synthesis = synthesis;
+        state.tasks = self.load_tasks(run, round).await?;
+        state.results = self.load_results(run, round).await?;
+        Ok(Some(RunRecord {
+            state,
+            phase,
+            error,
+        }))
+    }
+
+    pub async fn load_tasks(&self, run: &str, round: u32) -> Result<Vec<Task>> {
+        let run = run.to_string();
+        let rows = self
+            .conn
+            .call(move |c| {
+                let mut stmt = c.prepare(
+                    "SELECT id, role, brief, depends_on, kind, reply_to, status, session_id
+                     FROM tasks WHERE run_id=?1 AND round=?2 ORDER BY rowid",
+                )?;
+                let rows = stmt
+                    .query_map(params![run, round], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                            r.get::<_, String>(5)?,
+                            r.get::<_, String>(6)?,
+                            r.get::<_, Option<String>>(7)?,
+                        ))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok::<_, rusqlite::Error>(rows)
+            })
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(id, role, brief, depends, kind, reply_to, _status, _session)| Task {
+                    id,
+                    role,
+                    brief,
+                    depends_on: serde_json::from_str(&depends).unwrap_or_default(),
+                    kind,
+                    reply_to,
+                },
+            )
+            .collect())
+    }
+
+    pub async fn task_rows(
+        &self,
+        run: &str,
+        round: u32,
+    ) -> Result<Vec<(String, String, Option<String>)>> {
+        let run = run.to_string();
+        let rows = self
+            .conn
+            .call(move |c| {
+                let mut stmt = c.prepare(
+                    "SELECT id, status, session_id FROM tasks WHERE run_id=?1 AND round=?2 ORDER BY rowid",
+                )?;
+                let rows = stmt
+                    .query_map(params![run, round], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, Option<String>>(2)?,
+                        ))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok::<_, rusqlite::Error>(rows)
+            })
+            .await?;
+        Ok(rows)
+    }
+
+    pub async fn load_results(&self, run: &str, round: u32) -> Result<Vec<TaskResult>> {
+        let run = run.to_string();
+        let rows = self
+            .conn
+            .call(move |c| {
+                let mut stmt = c.prepare(
+                    "SELECT task_id, role, ok, output, session_id, cost, tokens
+                     FROM results WHERE run_id=?1 AND round=?2 ORDER BY rowid",
+                )?;
+                let rows = stmt
+                    .query_map(params![run, round], |r| {
+                        Ok(TaskResult {
+                            task_id: r.get(0)?,
+                            role: r.get(1)?,
+                            ok: r.get::<_, i64>(2)? != 0,
+                            output: r.get(3)?,
+                            round,
+                            session_id: r.get(4)?,
+                            cost: r.get(5)?,
+                            tokens: r.get(6)?,
+                        })
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok::<_, rusqlite::Error>(rows)
+            })
+            .await?;
+        Ok(rows)
+    }
+
+    pub async fn list_runs(&self, limit: usize) -> Result<Vec<RunMeta>> {
+        let rows = self
+            .conn
+            .call(move |c| {
+                let mut stmt = c.prepare(
+                    "SELECT id, phase, verdict, rounds, error, updated_at FROM runs
+                     ORDER BY updated_at DESC LIMIT ?1",
+                )?;
+                let rows = stmt
+                    .query_map(params![limit as i64], |r| {
+                        Ok(RunMeta {
+                            id: r.get(0)?,
+                            phase: r.get(1)?,
+                            verdict: r.get(2)?,
+                            rounds: r.get(3)?,
+                            error: r.get(4)?,
+                            updated_at: r.get(5)?,
+                        })
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok::<_, rusqlite::Error>(rows)
+            })
+            .await?;
+        Ok(rows)
+    }
+
+    pub async fn add_event(
+        &self,
+        run: &str,
+        phase: &str,
+        level: &str,
+        task_id: Option<&str>,
+        message: &str,
+        data: Option<&str>,
+    ) -> Result<()> {
+        let run = run.to_string();
+        let phase = phase.to_string();
+        let level = level.to_string();
+        let task_id = task_id.map(str::to_string);
+        let message = message.to_string();
+        let data = data.map(str::to_string);
+        self.conn
+            .call(move |c| {
+                c.execute(
+                    "INSERT INTO events (run_id, ts, phase, level, task_id, message, data)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![run, now_ms(), phase, level, task_id, message, data],
+                )?;
+                Ok::<(), rusqlite::Error>(())
+            })
+            .await?;
+        Ok(())
+    }
+
+    pub async fn events(&self, run: &str, limit: usize) -> Result<Vec<String>> {
+        let run = run.to_string();
+        let rows = self
+            .conn
+            .call(move |c| {
+                let mut stmt = c.prepare(
+                    "SELECT ts, phase, level, task_id, message FROM events
+                     WHERE run_id=?1 ORDER BY id LIMIT ?2",
+                )?;
+                let rows = stmt
+                    .query_map(params![run, limit as i64], |r| {
+                        let ts: i64 = r.get(0)?;
+                        let phase: String = r.get(1)?;
+                        let level: String = r.get(2)?;
+                        let task: Option<String> = r.get(3)?;
+                        let message: String = r.get(4)?;
+                        Ok(format!(
+                            "{ts} {level:<5} {phase:<9} {}{}",
+                            task.map(|t| format!("[{t}] ")).unwrap_or_default(),
+                            message
+                        ))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok::<_, rusqlite::Error>(rows)
+            })
+            .await?;
+        Ok(rows)
+    }
+
+    pub async fn prune(&self, keep_days: u64) -> Result<usize> {
+        let cutoff = now_ms() - (keep_days as i64) * 86_400_000;
+        let deleted = self
+            .conn
+            .call(move |c| {
+                let ids: Vec<String> = {
+                    let mut stmt = c.prepare("SELECT id FROM runs WHERE updated_at < ?1")?;
+                    stmt.query_map(params![cutoff], |r| r.get(0))?
+                        .collect::<rusqlite::Result<Vec<String>>>()?
+                };
+                let tx = c.transaction()?;
+                for id in &ids {
+                    tx.execute("DELETE FROM tasks WHERE run_id=?1", params![id])?;
+                    tx.execute("DELETE FROM results WHERE run_id=?1", params![id])?;
+                    tx.execute("DELETE FROM events WHERE run_id=?1", params![id])?;
+                    tx.execute("DELETE FROM runs WHERE id=?1", params![id])?;
+                }
+                tx.commit()?;
+                Ok::<_, rusqlite::Error>(ids.len())
+            })
+            .await?;
+        Ok(deleted)
+    }
+}

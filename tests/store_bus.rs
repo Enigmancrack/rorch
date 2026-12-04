@@ -1,0 +1,84 @@
+use rorch::bus::Bus;
+use rorch::model::{Task, TaskResult};
+use rorch::store::Store;
+
+#[tokio::test]
+async fn store_roundtrip_and_prune() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("runs.sqlite")).await.unwrap();
+    store
+        .upsert_run("run-1", "goal", &["criterion".into()])
+        .await
+        .unwrap();
+    let tasks = vec![
+        Task::work("t1", "researcher", "find facts"),
+        Task::work("t2", "coder", "write code"),
+    ];
+    store.save_tasks("run-1", 0, &tasks).await.unwrap();
+    store
+        .set_task_status("run-1", 0, "t1", "running", Some("ses_1"))
+        .await
+        .unwrap();
+    let result = TaskResult {
+        task_id: "t1".into(),
+        role: "researcher".into(),
+        output: "found".into(),
+        ok: true,
+        round: 0,
+        session_id: Some("ses_1".into()),
+        cost: 0.1,
+        tokens: 3,
+    };
+    store.save_result("run-1", &result).await.unwrap();
+    store.set_phase("run-1", "dispatch").await.unwrap();
+    store.set_outcome("run-1", None, 0, 0, None).await.unwrap();
+
+    let record = store.load_run("run-1").await.unwrap().expect("run");
+    assert_eq!(record.phase, "dispatch");
+    assert_eq!(record.state.goal, "goal");
+    assert_eq!(record.state.tasks.len(), 2);
+    assert_eq!(record.state.results.len(), 1);
+    assert_eq!(record.state.results[0].output, "found");
+    let rows = store.task_rows("run-1", 0).await.unwrap();
+    assert!(rows.iter().any(|(id, status, session)| {
+        id == "t1" && status == "running" && session.as_deref() == Some("ses_1")
+    }));
+
+    let runs = store.list_runs(10).await.unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(store.events("run-1", 10).await.unwrap().len(), 0);
+
+    let deleted = store.prune(0).await.unwrap();
+    assert_eq!(deleted, 1);
+    assert!(store.load_run("run-1").await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn bus_roundtrip() {
+    let dir = tempfile::tempdir().unwrap();
+    let bus = Bus::open("run-bus", &dir.path().join("bus.sqlite"))
+        .await
+        .unwrap();
+    let question = bus
+        .send("t1", "reviewer", "is it safe?", "question", "")
+        .await
+        .unwrap();
+    let open = bus.open_questions().await.unwrap();
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].id, question);
+    assert!(bus.inbox("t1", true).await.unwrap().is_empty());
+    let delivered = bus.consume("reviewer").await.unwrap();
+    assert_eq!(delivered.len(), 1);
+    let answer = bus
+        .send("a-1", "t1", "ano", "answer", &question)
+        .await
+        .unwrap();
+    bus.mark(&question, "answered").await.unwrap();
+    assert!(bus.open_questions().await.unwrap().is_empty());
+    let inbox = bus.consume("t1").await.unwrap();
+    assert_eq!(inbox.len(), 1);
+    assert_eq!(inbox[0].body, "ano");
+    assert_eq!(inbox[0].reply_to, question);
+    assert_eq!(bus.log().await.unwrap().len(), 2);
+    assert!(bus.find(&answer).await.unwrap().is_some());
+}

@@ -1,0 +1,5 @@
+Orchestrate OpenCode agent sessions: plan, parallel workers, verify
+
+Usage: rorch <COMMAND>
+
+...

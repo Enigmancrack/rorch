@@ -1,0 +1,5 @@
+Agent message bus (agents talk through the orchestrator)
+
+Usage: rorch bus <COMMAND>
+
+...

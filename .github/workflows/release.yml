@@ -1,0 +1,28 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: build x86_64-linux
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked
+      - run: |
+          strip target/release/rorch
+          tar -czf rorch-x86_64-unknown-linux-gnu.tar.gz -C target/release rorch
+          sha256sum rorch-x86_64-unknown-linux-gnu.tar.gz > rorch-x86_64-unknown-linux-gnu.tar.gz.sha256
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            rorch-x86_64-unknown-linux-gnu.tar.gz
+            rorch-x86_64-unknown-linux-gnu.tar.gz.sha256
+          generate_release_notes: false

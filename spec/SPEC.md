@@ -1,0 +1,65 @@
+# rorch
+
+A single-binary orchestrator for OpenCode agent sessions. It plans a goal, fans the
+plan out to parallel workers (real child sessions, visible in the TUI), relays
+questions between roles, synthesises the outputs and verifies the result. It is the
+Rust replacement for the earlier Python/LangGraph prototype of the same tool.
+
+## Inputs
+
+- `rorch run "<goal>" [-a <criterion>]... [--thread-id ID] [--executor session|subagent|tools|llm] [--brain MODEL] [--via http|session] [--stream] [--json]`
+- `rorch audit <path> [--lang L] [--no-stream] [--json]`
+- `rorch resume <thread-id>`, `rorch status`, `rorch explain`, `rorch doctor [--deep]`,
+  `rorch models [--probe-all]`, `rorch graph`, `rorch cancel <thread-id>`,
+  `rorch logs <thread-id>`, `rorch prune [--days N]`
+- `rorch bus ask|inbox|log --run <id> ...`
+- Configuration: `~/.config/rorch/config.toml` (`~/.config/orchestrator/config.toml` is still read) (`[llm]`, `[run]`, `[subagent]`,
+  `[subagent.role_agents]`, `[api]`, `[brain]`), overridden by `ORCH_*` environment
+  variables.
+- The OpenCode server endpoint and password: `~/.local/state/opencode/service.json`
+  (or `ORCH_API_URL` / `ORCH_API_PASSWORD`).
+- The parent chat session: `OPENCODE_SESSION_ID` or `ORCH_PARENT_SESSION`.
+- Brain endpoint: OpenAI-compatible `[llm] base_url` (default `http://127.0.0.1:3334/v1`).
+
+## Outputs
+
+- Human output on stdout: a configuration banner, `--stream` phase lines
+  (`▶ plan`, `▶ wave`, `✅/❌ agent`, `▶ synthesis`, `▶ verify`), the synthesis and a
+  per-agent summary. `--json` prints one object with `thread_id`, `verdict`, `rounds`,
+  `synthesis` and `tasks`.
+- State in `~/.local/share/rorch/runs.sqlite`: runs, tasks, results, events.
+- Bus messages in `~/.local/share/rorch/bus.sqlite`.
+- Child sessions are created under the parent session with the title template from
+  `[subagent] title_template`, and deleted after they finish unless
+  `[run] keep_children = true`.
+- Exit code 0 when the command ran (even if verification failed; `verdict` says so),
+  1 on an infrastructure error, 2 on bad CLI usage.
+
+## Errors
+
+- Missing engine or service file: a one-line error naming the file, exit 1.
+- Dead or quota-limited model: preflight/fallback chain; if every candidate fails the
+  run ends `failed` with the model errors, never with a silent empty result.
+- A worker that exceeds `[run] task_timeout` (default 1800 s) is interrupted
+  (`POST /api/session/{id}/interrupt`) and recorded as a failed result; the run
+  continues with the remaining workers.
+- Invalid plan JSON: one repair attempt, then a single researcher task as fallback.
+- SIGINT/SIGTERM: every live child session is interrupted, the run is stored as
+  `cancelled`, exit 0.
+- An engine restart mid-run is detected from the service pid; the run ends
+  `failed: engine_restarted` and `rorch resume` continues it.
+
+## Out of scope
+
+- A graphical UI. The terminal stream and the TUI's child-session panel are the UI.
+- Editing code by itself. Workers do the work; orch only plans, dispatches and verifies.
+- Running MCP servers. The engine owns them.
+- Automatic git commits or pushes from the orchestrator process.
+
+## Open questions
+
+- [x] Which language? Rust binary, no Python runtime.
+- [x] Which brain? Direct OpenAI-compatible HTTP with preflight and a fallback chain;
+      `via = "session"` stays as an opt-in.
+- [x] How to deploy? A single static binary; state and config live under `~/.config/rorch`
+      and `~/.local/share/rorch`.
