@@ -37,11 +37,11 @@ enum Command {
         acceptance: Vec<String>,
         #[arg(long = "thread-id", default_value = "")]
         thread_id: String,
-        #[arg(long)]
+        #[arg(long, value_parser = ["session", "subagent", "tools", "llm"])]
         executor: Option<String>,
         #[arg(long)]
         brain: Option<String>,
-        #[arg(long)]
+        #[arg(long, value_parser = ["http", "session"])]
         via: Option<String>,
         #[arg(long)]
         stream: bool,
@@ -51,11 +51,11 @@ enum Command {
     /// Audit a path: structure + build/test/lint + risks with file:line.
     Audit {
         path: String,
-        #[arg(long)]
+        #[arg(long, default_value = "")]
         lang: String,
         #[arg(long)]
         brain: Option<String>,
-        #[arg(long)]
+        #[arg(long, value_parser = ["http", "session"])]
         via: Option<String>,
         #[arg(short = 'a', long = "acceptance", action = ArgAction::Append)]
         acceptance: Vec<String>,
@@ -164,13 +164,13 @@ pub async fn main() -> Result<()> {
         } => {
             let mut cfg = Config::load();
             if let Some(executor) = executor {
-                cfg.executor = executor;
+                cfg.executor = executor.to_ascii_lowercase();
             }
             if let Some(brain) = brain {
                 cfg.model = brain;
             }
             if let Some(via) = via {
-                cfg.via = via;
+                cfg.via = via.to_ascii_lowercase();
             }
             run_command(goal, acceptance, thread_id, cfg, stream, json_out, false).await
         }
@@ -189,7 +189,7 @@ pub async fn main() -> Result<()> {
                 cfg.model = brain;
             }
             if let Some(via) = via {
-                cfg.via = via;
+                cfg.via = via.to_ascii_lowercase();
             }
             let tid = if thread_id.is_empty() {
                 short_id()

@@ -4,6 +4,17 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [2.2.1] — 2026-12-04
+
+### Fixed
+
+- `rorch audit` no longer requires `--lang`: the flag defaults to empty, matching the handler
+  branch and the documented form `rorch audit <path> [--lang L]`.
+- `--executor` and `--via` are validated by clap before a run starts (`session|subagent|tools|llm`
+  and `http|session`), so a typo fails with exit 2 instead of burning a run on a bogus worker
+  kind. Values are lower-cased on assignment, so `--executor Session` no longer falls through
+  to "unknown executor" at task time.
+
 ## [2.2.0] — 2026-12-04
 
 ### Added
