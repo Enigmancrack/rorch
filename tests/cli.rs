@@ -229,3 +229,40 @@ async fn trace_of_unknown_run_fails() {
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("not found"));
 }
+
+#[test]
+fn audit_lang_is_optional() {
+    let out = rorch().args(["audit", "--help"]).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success());
+    assert!(
+        text.contains("Usage: rorch audit [OPTIONS] <PATH>"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("--lang <LANG>\n\n          [required]"),
+        "{text}"
+    );
+}
+
+#[test]
+fn invalid_executor_is_rejected_before_any_run() {
+    let out = rorch()
+        .args(["run", "x", "--executor", "Bogus"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(text.contains("invalid value 'Bogus'"), "{text}");
+}
+
+#[test]
+fn invalid_via_is_rejected_before_any_run() {
+    let out = rorch()
+        .args(["run", "x", "--via", "nope"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(text.contains("invalid value 'nope'"), "{text}");
+}

@@ -10,10 +10,8 @@ State of the project for whoever (agent or human) continues next. Companion to
 - **Language:** Rust only, no runtime inside the crate besides a running OpenCode server and
   an OpenAI-compatible brain endpoint.
 - **Code gate:** green — `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
-  `cargo test --all-targets` (34 tests).
-- **Spec gate:** `rust-anything` is unavailable in this environment, so `rust-anything spec check .`
-  and approval of the updated version snapshot remain outstanding. The five recorded CLI cases
-  were manually checked against the release binary.
+  `cargo test --all-targets`.
+- **Spec gate:** `rust-anything spec check .` with five approved CLI cases.
 - **Coverage of behaviour:** API client (retry, poll, interrupt, export), full pipeline
   (pass, replan once, invalid plan fallback, bus questions, resume without re-dispatch),
   SQLite store and bus round-trip, tool jail and shell allowlist, config precedence and title
