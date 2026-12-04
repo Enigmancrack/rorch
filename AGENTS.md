@@ -8,7 +8,7 @@ first; it is the map, not the manual. `README.md` is the user-facing view,
 
 `rorch` orchestrates OpenCode agent sessions: it asks a model for a plan, dispatches the plan
 to parallel child sessions, relays questions between roles over a SQLite bus, synthesizes
-the outputs and verifies the result against acceptance criteria. One static Rust binary, no
+the outputs and verifies the result against acceptance criteria. One self-contained Rust binary, no
 runtime dependencies. It talks to a running OpenCode server over HTTP.
 
 ```
@@ -112,5 +112,5 @@ test that opens an old database, never edit an existing migration.
 1. `cargo fmt --check`, `clippy`, `cargo test`, `rust-anything spec check .`.
 2. Bump `version` in `Cargo.toml`, add a `CHANGELOG.md` entry, update `docs/handoff.md`.
 3. Commit, `git tag -a vX.Y.Z -m "rorch X.Y.Z"`, `git push origin master --tags`.
-4. `.github/workflows/release.yml` builds the static binary, tars it with a sha256 and
+4. `.github/workflows/release.yml` builds the release binary, tars it with a sha256 and
    attaches both to the release. CI (`fmt`, `clippy -D warnings`, `test`) runs on every push.

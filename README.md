@@ -17,7 +17,7 @@ rewrite is the supported line: same architecture, none of the runtime baggage.
 
 | | Python prototype | rorch (Rust) |
 |---|---|---|
-| Install | `uv sync`, venv, five runtime deps (langgraph, langchain-openai, typer, rich, checkpoint-sqlite) | one static binary, no interpreter |
+| Install | `uv sync`, venv, five runtime deps (langgraph, langchain-openai, typer, rich, checkpoint-sqlite) | one self-contained binary, no interpreter |
 | Transport | `opencode api` subprocess, JSONL parsing | direct HTTP to the running server (`/api/session`, `/api/session/{id}/prompt`, `…/interrupt`, `…/export`) |
 | Timeouts | 360 s hard cap on `wait`, `ThreadPoolExecutor` threads | `time.idle` polling with a real deadline (`[run] task_timeout`, default 1800 s) and a real `interrupt` |
 | Concurrency | thread pool + hand-rolled semaphore | tokio `JoinSet` + `Semaphore` + `CancellationToken` |
@@ -25,7 +25,7 @@ rewrite is the supported line: same architecture, none of the runtime baggage.
 | Resume | re-dispatched workers that had already run | `rorch resume` only continues what was not finished |
 | Worker visibility | child sessions in the TUI | same, plus `keep_children = true` and `rorch prune` with a retention window |
 | Startup | interpreter + imports | ~10 ms |
-| Binary | — | 9.7 MB static ELF (LTO, stripped) |
+| Binary | — | 9.7 MB single ELF, SQLite bundled (LTO, stripped) |
 
 The prototype was a good start: LangGraph gave checkpointing and a graph for free. It lost
 on the operational details that matter daily — fake timeouts, blob state, a subprocess hop

@@ -61,5 +61,5 @@ Rust replacement for the earlier Python/LangGraph prototype of the same tool.
 - [x] Which language? Rust binary, no Python runtime.
 - [x] Which brain? Direct OpenAI-compatible HTTP with preflight and a fallback chain;
       `via = "session"` stays as an opt-in.
-- [x] How to deploy? A single static binary; state and config live under `~/.config/rorch`
+- [x] How to deploy? A single self-contained binary; state and config live under `~/.config/rorch`
       and `~/.local/share/rorch`.

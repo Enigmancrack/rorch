@@ -33,7 +33,7 @@ First public release of `rorch`, the Rust rewrite of the earlier Python/LangGrap
 
 ### Added
 
-- Single static binary (`rorch`) with no interpreter or venv; direct HTTP transport to the
+- Single self-contained binary (`rorch`) with no interpreter or venv; direct HTTP transport to the
   OpenCode server (`/api/session`, `/api/session/{id}/prompt`, `…/interrupt`, `…/export`).
 - Real deadlines: `time.idle` polling with `[run] task_timeout` (default 1800 s) and an
   actual `interrupt`, replacing the 360 s `wait` cap of the prototype.
