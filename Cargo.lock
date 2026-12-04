@@ -1239,11 +1239,7 @@ dependencies = [
 
 [[package]]
 name = "rorch"
-<<<<<<< HEAD
-version = "2.2.0"
-=======
-version = "2.1.1"
->>>>>>> e3caa36 (fix(cli): audit --lang optional, validate --executor/--via)
+version = "2.2.1"
 dependencies = [
  "anyhow",
  "async-trait",
