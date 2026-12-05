@@ -40,7 +40,7 @@ fn status_json_reports_false() {
         .unwrap();
     assert!(out.status.success());
     let text = String::from_utf8_lossy(&out.stdout);
-    assert!(text.contains("\"mounted\":false"), "{text}");
+    assert!(text.contains("\"mounts\":[]"), "{text}");
 }
 
 #[test]

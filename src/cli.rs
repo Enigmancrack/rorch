@@ -134,21 +134,37 @@ enum McpfsCmd {
         /// Mount only these servers (repeatable or comma-separated).
         #[arg(long, value_delimiter = ',')]
         only: Vec<String>,
-        /// Mount point (default: ~/.local/share/rorch/mcpfs/mnt).
+        /// Mount point (default: [mcpfs] mountpoint or ~/.local/share/rorch/mcpfs/mnt).
         #[arg(long)]
         mountpoint: Option<PathBuf>,
-        /// Path to mcpfs-fusefs (default: ~/mcpfs/target/release or PATH).
+        /// Path to mcpfs-fusefs (default: [mcpfs] binary, ~/mcpfs/target/release or PATH).
         #[arg(long)]
         binary: Option<PathBuf>,
+        /// Seconds to wait for the catalog; 0 starts the mount without waiting.
+        #[arg(long)]
+        wait: Option<u64>,
+        /// Treat an already live mount as success instead of an error.
+        #[arg(long)]
+        ensure: bool,
     },
-    /// Show whether the managed mount is live.
+    /// Show managed mounts; exits 1 when one is stale.
     Status {
         #[arg(long = "json")]
         json_out: bool,
+        /// Restart stale mounts from their stored configuration.
+        #[arg(long)]
+        fix: bool,
     },
-    /// Stop the mount process and unmount.
+    /// Stop a mount process and unmount.
     #[command(alias = "unmount")]
-    Umount,
+    Umount {
+        /// Mount point to unmount (default: the only managed mount).
+        #[arg(long)]
+        mountpoint: Option<PathBuf>,
+        /// Unmount every managed mount.
+        #[arg(long)]
+        all: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -266,9 +282,17 @@ pub async fn main() -> Result<()> {
                 only,
                 mountpoint,
                 binary,
-            } => crate::mcpfs::mount(only, mountpoint, binary),
-            McpfsCmd::Status { json_out } => crate::mcpfs::status(json_out),
-            McpfsCmd::Umount => crate::mcpfs::umount(),
+                wait,
+                ensure,
+            } => crate::mcpfs::mount(crate::mcpfs::MountOptions {
+                only,
+                mountpoint,
+                binary,
+                wait,
+                ensure,
+            }),
+            McpfsCmd::Status { json_out, fix } => crate::mcpfs::status(json_out, fix),
+            McpfsCmd::Umount { mountpoint, all } => crate::mcpfs::umount(mountpoint, all),
         },
     }
 }

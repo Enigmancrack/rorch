@@ -124,7 +124,28 @@ pub struct Config {
     pub retention_days: u64,
     pub preflight: bool,
     pub fallback_models: Vec<String>,
+    pub mcpfs: McpfsConfig,
     pub config_file: PathBuf,
+}
+
+/// Defaults for `rorch mcpfs`; CLI flags win over the config file.
+#[derive(Debug, Clone)]
+pub struct McpfsConfig {
+    pub mountpoint: String,
+    pub binary: String,
+    pub wait: u64,
+    pub servers: Vec<String>,
+}
+
+impl Default for McpfsConfig {
+    fn default() -> Self {
+        Self {
+            mountpoint: String::new(),
+            binary: String::new(),
+            wait: 45,
+            servers: Vec::new(),
+        }
+    }
 }
 
 impl Default for Config {
@@ -159,6 +180,7 @@ impl Default for Config {
             retention_days: 14,
             preflight: true,
             fallback_models: Vec::new(),
+            mcpfs: McpfsConfig::default(),
             config_file: config_path(),
         }
     }
@@ -189,6 +211,8 @@ struct RawConfig {
     api: ApiSection,
     #[serde(default)]
     brain: BrainSection,
+    #[serde(default)]
+    mcpfs: McpfsSection,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -239,6 +263,14 @@ struct BrainSection {
     via: Option<String>,
     preflight: Option<bool>,
     fallback: Option<Vec<String>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct McpfsSection {
+    mountpoint: Option<String>,
+    binary: Option<String>,
+    wait: Option<u64>,
+    servers: Option<Vec<String>>,
 }
 
 fn env_str(key: &str) -> Option<String> {
@@ -377,6 +409,19 @@ impl Config {
         }
         if let Some(v) = raw.brain.fallback {
             self.fallback_models = v;
+        }
+
+        if let Some(v) = raw.mcpfs.mountpoint {
+            self.mcpfs.mountpoint = v;
+        }
+        if let Some(v) = raw.mcpfs.binary {
+            self.mcpfs.binary = v;
+        }
+        if let Some(v) = raw.mcpfs.wait {
+            self.mcpfs.wait = v;
+        }
+        if let Some(v) = raw.mcpfs.servers {
+            self.mcpfs.servers = v;
         }
     }
 
@@ -523,5 +568,32 @@ impl Config {
                     .filter(|v| !v.is_empty())
             })
             .unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcpfs_section_overrides_defaults() {
+        let raw: RawConfig =
+            toml::from_str("[mcpfs]\nwait = 7\nservers = [\"rust-anything\"]\nmountpoint = \"/tmp/m\"\nbinary = \"/opt/mcpfs\"\n")
+                .unwrap();
+        let mut cfg = Config::default();
+        cfg.apply_raw(raw);
+        assert_eq!(cfg.mcpfs.wait, 7);
+        assert_eq!(cfg.mcpfs.servers, vec!["rust-anything"]);
+        assert_eq!(cfg.mcpfs.mountpoint, "/tmp/m");
+        assert_eq!(cfg.mcpfs.binary, "/opt/mcpfs");
+    }
+
+    #[test]
+    fn mcpfs_defaults_are_stable() {
+        let cfg = Config::default();
+        assert_eq!(cfg.mcpfs.wait, 45);
+        assert!(cfg.mcpfs.servers.is_empty());
+        assert!(cfg.mcpfs.mountpoint.is_empty());
+        assert!(cfg.mcpfs.binary.is_empty());
     }
 }

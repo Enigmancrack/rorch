@@ -13,8 +13,8 @@ Rust replacement for the earlier Python/LangGraph prototype of the same tool.
   `rorch models [--probe-all]`, `rorch graph [--run ID]`, `rorch cancel <thread-id>`,
   `rorch logs <thread-id> [-n N]`, `rorch trace <thread-id> [--json] [--limit N] [--cursor ID]`,
   `rorch prune [--days N]`
-- `rorch mcpfs mount [--only NAMES] [--mountpoint PATH] [--binary PATH]`,
-  `rorch mcpfs status [--json]`, `rorch mcpfs umount`
+- `rorch mcpfs mount [--only NAMES] [--mountpoint PATH] [--binary PATH] [--wait N] [--ensure]`,
+  `rorch mcpfs status [--json] [--fix]`, `rorch mcpfs umount [--mountpoint PATH] [--all]`
 - Configuration: `~/.config/rorch/config.toml` (`[llm]`, `[run]`, `[subagent]`,
   `[subagent.role_agents]`, `[api]`, `[brain]`), overridden by `RORCH_*` environment
   variables.

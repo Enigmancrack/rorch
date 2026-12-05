@@ -9,10 +9,12 @@ All notable changes to this project are documented here. The format follows
 ### Added
 
 - `rorch mcpfs mount|status|umount`: mount the enabled local stdio servers from
-  `~/.config/opencode/opencode.json` as a read-only filesystem through `mcpfs-fusefs`. The
-  mount is a detached process with state under `~/.local/share/rorch/mcpfs`; rorch waits up to
-  45 s for the catalog, reports tools, and cleans up the process, mount and per-server
-  environment wrappers on `umount`. The rorch binary gains no MCP dependency.
+  `~/.config/opencode/opencode.json` as a read-only filesystem through `mcpfs-fusefs`. Mounts
+  are tracked per mount point (state, logs and per-server wrappers under
+  `~/.local/share/rorch/mcpfs`), so several can run at once. PID identity is checked against the
+  process command line; `status` exits 1 on a stale mount and `--fix` restarts it; `mount
+  --wait N` and `--ensure` control readiness; `umount --all` cleans up. Defaults come from the
+  `[mcpfs]` config section. The rorch binary gains no MCP dependency.
 - Offline `tests/mcpfs.rs` for the command surface and state handling, and the `mcpfs_help`
   spec case.
 

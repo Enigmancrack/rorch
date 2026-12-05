@@ -11,8 +11,8 @@ State of the project for whoever (agent or human) continues next. Companion to
   an OpenAI-compatible brain endpoint.
 - **Code gate:** green — `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
   `cargo test --all-targets`.
-- **Spec gate:** `rust-anything spec check .` with five approved CLI cases; the new
-  `mcpfs_help` case is written and awaiting `spec approve --case mcpfs_help`.
+- **Spec gate:** `rust-anything spec check .` with six approved CLI cases (the `version` and
+  `mcpfs_help` snapshots were approved on 2026-12-05).
 - **Coverage of behaviour:** API client (retry, poll, interrupt, export), full pipeline
   (pass, replan once, invalid plan fallback, bus questions, resume without re-dispatch),
   SQLite store and bus round-trip, tool jail and shell allowlist, config precedence and title
@@ -44,11 +44,11 @@ With a live OpenCode server: `rorch doctor --deep`, then one small
 - No TUI of its own: the UI is the stream and the OpenCode session panel.
 - `mcpfs` mounts are per-user and depend on `/dev/fuse`, `fusermount3` and the external
   `mcpfs-fusefs` binary. Discovery runs once per mount: a slow server delays the whole catalog,
-  and a changed server list needs `rorch mcpfs umount && rorch mcpfs mount`.
+  and a changed server list needs a remount. Several mounts are tracked independently, keyed by
+  mount point; `status` exits 1 on a stale one and `--fix` restarts it.
 - Local mcpfs checkout (`~/mcpfs`, commit 48b359f) carries one patch: `vfs/src/mcp.rs` used
   `settings["directoryRead"]`, which panics when a server advertises the skills extension
-  without that key; it now uses `.get("directoryRead")`. Reapply after an upstream update, or
-  upstream the fix.
+  without that key; it now uses `.get("directoryRead")`. Upstream it, or reapply after a pull.
 
 ## Observability
 
@@ -60,8 +60,9 @@ viewer gave the prototype, and they need no extra process.
 
 ## Open work / next steps
 
-1. **Complete spec approval.** Run `rust-anything spec check .` and approve the changed
-   `version` and new `mcpfs_help` snapshots when the documented tool is available.
+1. **Upstream the mcpfs panic fix.** The local `vfs/src/mcp.rs` patch (missing `directoryRead`
+   key) is required for servers advertising the skills extension; a fresh clone of openai/mcpfs
+   still panics until it lands.
 2. **Windows/MSRV CI.** Add a matrix job only after reviewing the SIGPIPE and process-group
    code paths; until then the support statement remains Linux-first.
 3. **Publish the release.** After spec approval and authorization, tag 2.2.1 and publish the
