@@ -1,6 +1,6 @@
 [package]
 name = "rorch"
-version = "2.2.1"
+version = "2.3.0"
 edition = "2024"
 rust-version = "1.88"
 description = "Single-binary orchestrator for OpenCode agent sessions: plan, parallel child sessions, bus relay, synthesis and verification"
