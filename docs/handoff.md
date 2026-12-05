@@ -5,8 +5,7 @@ State of the project for whoever (agent or human) continues next. Companion to
 
 ## Current state
 
-- **Version:** 2.3.1 on master (subagent-visibility fix); 2.3.0 is the published GitHub release
-  (tag `v2.3.0`, Linux archive + sha256). The 2.3.1 tag is not created yet.
+- **Version:** 2.3.1, published as a GitHub release (tag `v2.3.1`, Linux archive + sha256).
 - **Language:** Rust only, no runtime inside the crate besides a running OpenCode server and
   an OpenAI-compatible brain endpoint.
 - **Code gate:** green — `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
@@ -73,8 +72,6 @@ viewer gave the prototype, and they need no extra process.
    still panics until it lands.
 2. **Windows/MSRV CI.** Add a matrix job only after reviewing the SIGPIPE and process-group
    code paths; until then the support statement remains Linux-first.
-3. **Publish 2.3.1.** Tag the subagent-visibility fix; the Release workflow builds the Linux
-   archive and attaches it with its sha256.
 
 ## Environment assumptions
 
