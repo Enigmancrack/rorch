@@ -10,7 +10,7 @@ fn rorch() -> Command {
 fn version_carries_the_binary_name() {
     let out = rorch().arg("--version").output().unwrap();
     assert!(out.status.success());
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "rorch 2.2.1\n");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "rorch 2.3.0\n");
 }
 
 #[test]
