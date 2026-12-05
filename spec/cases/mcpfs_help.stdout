@@ -1,0 +1,5 @@
+Mount MCP servers from the OpenCode config as a read-only filesystem
+
+Usage: rorch mcpfs <COMMAND>
+
+...

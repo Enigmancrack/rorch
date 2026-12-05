@@ -4,6 +4,18 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- `rorch mcpfs mount|status|umount`: mount the enabled local stdio servers from
+  `~/.config/opencode/opencode.json` as a read-only filesystem through `mcpfs-fusefs`. The
+  mount is a detached process with state under `~/.local/share/rorch/mcpfs`; rorch waits up to
+  45 s for the catalog, reports tools, and cleans up the process, mount and per-server
+  environment wrappers on `umount`. The rorch binary gains no MCP dependency.
+- Offline `tests/mcpfs.rs` for the command surface and state handling, and the `mcpfs_help`
+  spec case.
+
 ## [2.2.1] — 2026-12-04
 
 ### Fixed

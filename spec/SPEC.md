@@ -13,7 +13,8 @@ Rust replacement for the earlier Python/LangGraph prototype of the same tool.
   `rorch models [--probe-all]`, `rorch graph [--run ID]`, `rorch cancel <thread-id>`,
   `rorch logs <thread-id> [-n N]`, `rorch trace <thread-id> [--json] [--limit N] [--cursor ID]`,
   `rorch prune [--days N]`
-- `rorch bus ask|inbox|log --run <id> ...`
+- `rorch mcpfs mount [--only NAMES] [--mountpoint PATH] [--binary PATH]`,
+  `rorch mcpfs status [--json]`, `rorch mcpfs umount`
 - Configuration: `~/.config/rorch/config.toml` (`[llm]`, `[run]`, `[subagent]`,
   `[subagent.role_agents]`, `[api]`, `[brain]`), overridden by `RORCH_*` environment
   variables.
@@ -56,7 +57,9 @@ Rust replacement for the earlier Python/LangGraph prototype of the same tool.
 
 - A graphical UI. The terminal stream and the TUI's child-session panel are the UI.
 - Editing code by itself. Workers do the work; orch only plans, dispatches and verifies.
-- Running MCP servers. The engine owns them.
+- Running MCP servers. The engine owns them. `rorch mcpfs` only mounts what the OpenCode
+  config already declares, through the external `mcpfs-fusefs` binary; rorch is not an MCP
+  client and gains no protocol dependency.
 - Automatic git commits or pushes from the orchestrator process.
 
 ## Open questions
