@@ -82,6 +82,7 @@ risks with `file:line`).
 | `cancel <thread-id>` | interrupt every live child session of a run |
 | `prune [--days N]` | drop old runs, bus messages and `[rorch]` child sessions |
 | `bus ask\|inbox\|log` | agent-to-agent questions through the orchestrator |
+| `mcpfs mount\|status\|umount` | mount enabled MCP servers from the OpenCode config as read-only tool files |
 
 Exit codes: `0` the command ran (the verdict says whether it passed), `1` infrastructure
 error, `2` bad CLI usage.
@@ -100,6 +101,28 @@ will use a new schema version.
 Usage totals are sums of the output-token counts and costs reported by worker endpoints.
 `reported_cost` is not independently calculated; zero can mean that the endpoint did not
 provide cost data. `rorch status`, `run --json` and `trace --json` surface those totals.
+
+### MCP servers as files (mcpfs)
+
+`rorch mcpfs mount` starts [mcpfs](https://github.com/openai/mcpfs) against the enabled local
+stdio servers in `~/.config/opencode/opencode.json` and waits until the catalog is visible:
+
+```bash
+rorch mcpfs mount --only rust-anything
+rorch mcpfs status
+rorch mcpfs umount
+```
+
+The mount point defaults to `~/.local/share/rorch/mcpfs/mnt`. `tools/<name>` are executable
+scripts (`echo '{}' | tools/<name>`), with `resources/`, `skills/` and a `search` script next to
+them. Point a worker at that path instead of teaching it MCP: the protocol stays in `mcpfs`,
+rorch stays one binary. `--only` limits the mount (repeatable or comma-separated); servers with
+an `environment` block get a 0700 wrapper script so their variables are not exported globally.
+
+Requirements: `/dev/fuse`, `fusermount3`, and the `mcpfs-fusefs` binary (`cargo build --release`
+in the mcpfs checkout; rorch looks in `~/mcpfs/target/release`, then `PATH`, then `--binary`).
+Discovery runs once per mount, a slow server delays the whole catalog, and a changed server list
+needs a remount. Overrides: `RORCH_OPENCODE_CONFIG`, `RORCH_MCPFS_HOME`, `RORCH_MCPFS_BIN`.
 
 ## Executors
 

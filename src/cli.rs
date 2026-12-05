@@ -1,6 +1,7 @@
 //! `rorch` CLI: plan/dispatch/verify plus status, resume, cancel, logs and prune.
 
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -119,6 +120,35 @@ enum Command {
         #[command(subcommand)]
         action: BusCmd,
     },
+    /// Mount MCP servers from the OpenCode config as a read-only filesystem.
+    Mcpfs {
+        #[command(subcommand)]
+        action: McpfsCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum McpfsCmd {
+    /// Start the mcpfs mount and wait until the catalog is visible.
+    Mount {
+        /// Mount only these servers (repeatable or comma-separated).
+        #[arg(long, value_delimiter = ',')]
+        only: Vec<String>,
+        /// Mount point (default: ~/.local/share/rorch/mcpfs/mnt).
+        #[arg(long)]
+        mountpoint: Option<PathBuf>,
+        /// Path to mcpfs-fusefs (default: ~/mcpfs/target/release or PATH).
+        #[arg(long)]
+        binary: Option<PathBuf>,
+    },
+    /// Show whether the managed mount is live.
+    Status {
+        #[arg(long = "json")]
+        json_out: bool,
+    },
+    /// Stop the mount process and unmount.
+    #[command(alias = "unmount")]
+    Umount,
 }
 
 #[derive(Subcommand)]
@@ -231,6 +261,15 @@ pub async fn main() -> Result<()> {
         Command::Logs { thread_id, limit } => logs(&thread_id, limit).await,
         Command::Prune { days } => prune(days).await,
         Command::Bus { action } => bus_command(action).await,
+        Command::Mcpfs { action } => match action {
+            McpfsCmd::Mount {
+                only,
+                mountpoint,
+                binary,
+            } => crate::mcpfs::mount(only, mountpoint, binary),
+            McpfsCmd::Status { json_out } => crate::mcpfs::status(json_out),
+            McpfsCmd::Umount => crate::mcpfs::umount(),
+        },
     }
 }
 

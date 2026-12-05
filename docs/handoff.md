@@ -11,11 +11,12 @@ State of the project for whoever (agent or human) continues next. Companion to
   an OpenAI-compatible brain endpoint.
 - **Code gate:** green — `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
   `cargo test --all-targets`.
-- **Spec gate:** `rust-anything spec check .` with five approved CLI cases.
+- **Spec gate:** `rust-anything spec check .` with five approved CLI cases; the new
+  `mcpfs_help` case is written and awaiting `spec approve --case mcpfs_help`.
 - **Coverage of behaviour:** API client (retry, poll, interrupt, export), full pipeline
   (pass, replan once, invalid plan fallback, bus questions, resume without re-dispatch),
   SQLite store and bus round-trip, tool jail and shell allowlist, config precedence and title
-  template, CLI surface.
+  template, CLI surface, the `mcpfs` mount lifecycle (state, wrappers, clean errors).
 
 ## How to verify a checkout in two minutes
 
@@ -41,6 +42,13 @@ With a live OpenCode server: `rorch doctor --deep`, then one small
 - Verification is model judgement against acceptance criteria, not a formal prover. It is
   honest about a failed verdict, but a `pass` is only as good as the criteria.
 - No TUI of its own: the UI is the stream and the OpenCode session panel.
+- `mcpfs` mounts are per-user and depend on `/dev/fuse`, `fusermount3` and the external
+  `mcpfs-fusefs` binary. Discovery runs once per mount: a slow server delays the whole catalog,
+  and a changed server list needs `rorch mcpfs umount && rorch mcpfs mount`.
+- Local mcpfs checkout (`~/mcpfs`, commit 48b359f) carries one patch: `vfs/src/mcp.rs` used
+  `settings["directoryRead"]`, which panics when a server advertises the skills extension
+  without that key; it now uses `.get("directoryRead")`. Reapply after an upstream update, or
+  upstream the fix.
 
 ## Observability
 
@@ -52,8 +60,8 @@ viewer gave the prototype, and they need no extra process.
 
 ## Open work / next steps
 
-1. **Complete spec approval.** Run `rust-anything spec check .` and approve the changed version
-   snapshot when the documented tool is available.
+1. **Complete spec approval.** Run `rust-anything spec check .` and approve the changed
+   `version` and new `mcpfs_help` snapshots when the documented tool is available.
 2. **Windows/MSRV CI.** Add a matrix job only after reviewing the SIGPIPE and process-group
    code paths; until then the support statement remains Linux-first.
 3. **Publish the release.** After spec approval and authorization, tag 2.2.1 and publish the
@@ -77,3 +85,5 @@ viewer gave the prototype, and they need no extra process.
 | wrong model used | `src/brain.rs` (`resolve_model`, cache), `rorch models` |
 | bus question never answered | `src/engine.rs` (relay), `src/bus.rs` (mark/find) |
 | child sessions pile up | `[run] keep_children`, `rorch prune`, `retention_days` |
+| `mcpfs mount` exits or the catalog is empty | `~/.local/share/rorch/mcpfs/mount.log`, `rorch mcpfs status`, `src/mcpfs.rs` |
+| `mcpfs-fusefs` panics during discovery | upstream mcpfs `vfs/src/mcp.rs` (see Known limitations) |

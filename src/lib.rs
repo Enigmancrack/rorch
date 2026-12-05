@@ -7,6 +7,7 @@ pub mod cli;
 pub mod config;
 pub mod engine;
 pub mod executors;
+pub mod mcpfs;
 pub mod model;
 pub mod store;
 pub mod tools;
