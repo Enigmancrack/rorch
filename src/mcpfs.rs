@@ -19,6 +19,47 @@ use serde_json::Value;
 
 use crate::config::Config;
 
+/// Serializes state mutations so two `rorch mcpfs mount` calls cannot race
+/// each other's state files and wrappers.
+struct StateLock {
+    _file: fs::File,
+}
+
+fn lock_state() -> Result<StateLock> {
+    let dir = base_dir();
+    fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+    let path = dir.join("state.lock");
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("open {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            // SAFETY: the descriptor belongs to `file`, which outlives the call.
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc == 0 {
+                break;
+            }
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::EWOULDBLOCK) {
+                return Err(err).with_context(|| format!("lock {}", path.display()));
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "another `rorch mcpfs` holds {}; retry in a moment",
+                path.display()
+            );
+            sleep(Duration::from_millis(100));
+        }
+    }
+    Ok(StateLock { _file: file })
+}
+
 const BINARY_NAME: &str = "mcpfs-fusefs";
 const DEFAULT_WAIT: u64 = 45;
 const POLL: Duration = Duration::from_millis(200);
@@ -530,6 +571,7 @@ pub fn mount(opts: MountOptions) -> Result<()> {
         opts.only
     };
     let wait = opts.wait.unwrap_or(cfg.mcpfs.wait);
+    let _lock = lock_state()?;
 
     let mountpoint = resolve_mountpoint(match opts.mountpoint {
         Some(path) => path,
@@ -762,6 +804,7 @@ fn status_fix(json_out: bool) -> Result<()> {
 
 /// Stop one or all managed mounts and drop their state and wrappers.
 pub fn umount(mountpoint: Option<PathBuf>, all: bool) -> Result<()> {
+    let _lock = lock_state()?;
     let mut targets = read_states()?;
     ensure!(!targets.is_empty(), "mcpfs is not mounted");
     if !all {

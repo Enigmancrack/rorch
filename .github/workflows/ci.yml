@@ -11,7 +11,6 @@ env:
 
 jobs:
   gate:
-    name: fmt · clippy · test
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -19,6 +18,49 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --check
-      - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test --all-targets
+      - name: Format
+        run: cargo fmt --check
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Tests
+        run: cargo test --all-targets
+
+  fuse:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install FUSE
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y fuse3
+          test -e /dev/fuse
+      - name: Build mcpfs (fork with the directoryRead fix)
+        run: |
+          git clone --depth 1 --branch main \
+            https://github.com/Enigmancrack/mcpfs /tmp/mcpfs
+          cargo build --release --locked \
+            --manifest-path /tmp/mcpfs/Cargo.toml -p mcpfs-fusefs
+      - name: Build rorch
+        run: cargo build --release
+      - name: Mount, invoke a tool, unmount
+        env:
+          RORCH_MCPFS_HOME: /tmp/rorch-mcpfs-home
+          RORCH_OPENCODE_CONFIG: /tmp/opencode.json
+        run: |
+          cat > /tmp/opencode.json <<'JSON'
+          {"mcp":{"servers":{"ci":{"type":"local","command":["python3","/tmp/mcpfs/tests/mcp_server.py"]}}}}
+          JSON
+          ./target/release/rorch mcpfs mount --only ci --mountpoint /tmp/ci-mnt \
+            --binary /tmp/mcpfs/target/release/mcpfs-fusefs
+          test -x /tmp/ci-mnt/tools/do_stuff
+          out=$(echo '{"answer":42}' | /tmp/ci-mnt/tools/do_stuff)
+          echo "$out"
+          test -n "$out"
+          ./target/release/rorch mcpfs status --json | grep -q '"mounted":true'
+          ./target/release/rorch mcpfs umount
+          ./target/release/rorch mcpfs status | grep -q 'not mounted'
+      - name: Mount log on failure
+        if: failure()
+        run: cat /tmp/rorch-mcpfs-home/mount.log || true
