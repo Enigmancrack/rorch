@@ -10,7 +10,9 @@ State of the project for whoever (agent or human) continues next. Companion to
 - **Language:** Rust only, no runtime inside the crate besides a running OpenCode server and
   an OpenAI-compatible brain endpoint.
 - **Code gate:** green — `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
-  `cargo test --all-targets`.
+  `cargo test --all-targets`. CI (`.github/workflows/ci.yml`) runs the same gate and a FUSE job
+  that builds the `Enigmancrack/mcpfs` fork, mounts the fixture server, invokes a tool and
+  unmounts.
 - **Spec gate:** `rust-anything spec check .` with six approved CLI cases (the `version` and
   `mcpfs_help` snapshots were approved on 2026-12-05).
 - **Coverage of behaviour:** API client (retry, poll, interrupt, export), full pipeline
@@ -46,9 +48,11 @@ With a live OpenCode server: `rorch doctor --deep`, then one small
   `mcpfs-fusefs` binary. Discovery runs once per mount: a slow server delays the whole catalog,
   and a changed server list needs a remount. Several mounts are tracked independently, keyed by
   mount point; `status` exits 1 on a stale one and `--fix` restarts it.
-- Local mcpfs checkout (`~/mcpfs`, commit 48b359f) carries one patch: `vfs/src/mcp.rs` used
+- Local mcpfs checkout (`~/mcpfs`) carries one patch: `vfs/src/mcp.rs` used
   `settings["directoryRead"]`, which panics when a server advertises the skills extension
-  without that key; it now uses `.get("directoryRead")`. Upstream it, or reapply after a pull.
+  without that key; it now uses `.get("directoryRead")`. The fix, a fixture mode and a
+  regression test are published on the fork `Enigmancrack/mcpfs` (main, 27278b4), which the CI
+  FUSE job builds; no upstream PR is open.
 
 ## Observability
 

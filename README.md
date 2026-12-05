@@ -136,9 +136,10 @@ servers = ["rust-anything", "context7"]        # optional default --only
 
 Requirements: `/dev/fuse`, `fusermount3`, and the `mcpfs-fusefs` binary (`cargo build --release`
 in the mcpfs checkout; rorch looks in `[mcpfs] binary`, `~/mcpfs/target/release`, then `PATH`,
-then `--binary`). Discovery runs once per mount, a slow server delays the whole catalog, and a
-changed server list needs a remount. Overrides: `RORCH_OPENCODE_CONFIG`, `RORCH_MCPFS_HOME`,
-`RORCH_MCPFS_BIN`.
+then `--binary`). `mount` and `umount` take an exclusive lock on the state directory, so a
+concurrent invocation waits instead of racing the state files. Discovery runs once per mount, a
+slow server delays the whole catalog, and a changed server list needs a remount. Overrides:
+`RORCH_OPENCODE_CONFIG`, `RORCH_MCPFS_HOME`, `RORCH_MCPFS_BIN`.
 
 ## Executors
 

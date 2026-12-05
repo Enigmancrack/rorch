@@ -17,6 +17,13 @@ All notable changes to this project are documented here. The format follows
   `[mcpfs]` config section. The rorch binary gains no MCP dependency.
 - Offline `tests/mcpfs.rs` for the command surface and state handling, and the `mcpfs_help`
   spec case.
+- `.github/workflows/ci.yml`: the fmt/clippy/test gate plus a FUSE job that builds the
+  `Enigmancrack/mcpfs` fork and exercises mount, tool invocation and umount on ubuntu-latest.
+
+### Changed
+
+- `rorch mcpfs mount` and `umount` take an exclusive lock on the state directory, so concurrent
+  invocations wait instead of racing state files and wrappers.
 
 ## [2.2.1] — 2026-12-04
 
