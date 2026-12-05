@@ -119,10 +119,26 @@ them. Point a worker at that path instead of teaching it MCP: the protocol stays
 rorch stays one binary. `--only` limits the mount (repeatable or comma-separated); servers with
 an `environment` block get a 0700 wrapper script so their variables are not exported globally.
 
+Every mount is tracked separately, so `--mountpoint` can run several at once. `rorch mcpfs
+status` exits 1 when a tracked mount is stale, and `--fix` restarts it from the stored server
+list. `mount --ensure` treats a live mount as success; `--wait 0` starts without waiting for the
+catalog. `umount --all` stops every managed mount.
+
+Persistent defaults live in `~/.config/rorch/config.toml`:
+
+```toml
+[mcpfs]
+mountpoint = "~/.local/share/rorch/mcpfs/mnt"  # or any path
+binary = "~/mcpfs/target/release/mcpfs-fusefs"
+wait = 45
+servers = ["rust-anything", "context7"]        # optional default --only
+```
+
 Requirements: `/dev/fuse`, `fusermount3`, and the `mcpfs-fusefs` binary (`cargo build --release`
-in the mcpfs checkout; rorch looks in `~/mcpfs/target/release`, then `PATH`, then `--binary`).
-Discovery runs once per mount, a slow server delays the whole catalog, and a changed server list
-needs a remount. Overrides: `RORCH_OPENCODE_CONFIG`, `RORCH_MCPFS_HOME`, `RORCH_MCPFS_BIN`.
+in the mcpfs checkout; rorch looks in `[mcpfs] binary`, `~/mcpfs/target/release`, then `PATH`,
+then `--binary`). Discovery runs once per mount, a slow server delays the whole catalog, and a
+changed server list needs a remount. Overrides: `RORCH_OPENCODE_CONFIG`, `RORCH_MCPFS_HOME`,
+`RORCH_MCPFS_BIN`.
 
 ## Executors
 

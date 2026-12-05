@@ -1,11 +1,12 @@
-//! Managed mcpfs mount: expose configured MCP servers as a read-only filesystem.
+//! Managed mcpfs mounts: expose configured MCP servers as read-only filesystems.
 //!
 //! rorch does not speak MCP itself. `mcpfs` (openai/mcpfs) mounts every enabled
 //! local stdio server from the OpenCode config as a directory of tool scripts,
-//! resources and skills; workers only need a path. The mount is a separate
-//! process, so the rorch binary stays dependency-free.
+//! resources and skills; workers only need a path. Each mount is a separate
+//! process with its own state, so the rorch binary stays dependency-free.
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -16,8 +17,11 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::config::Config;
+
 const BINARY_NAME: &str = "mcpfs-fusefs";
-const READY_TIMEOUT: Duration = Duration::from_secs(45);
+const DEFAULT_WAIT: u64 = 45;
+const POLL: Duration = Duration::from_millis(200);
 
 /// One local MCP server as declared in the OpenCode config.
 #[derive(Debug, Clone)]
@@ -35,6 +39,22 @@ struct State {
     started_at: u64,
     binary: String,
     log: String,
+    #[serde(default = "default_wait")]
+    wait: u64,
+}
+
+fn default_wait() -> u64 {
+    DEFAULT_WAIT
+}
+
+/// CLI input for `rorch mcpfs mount`.
+#[derive(Debug, Default)]
+pub struct MountOptions {
+    pub only: Vec<String>,
+    pub mountpoint: Option<PathBuf>,
+    pub binary: Option<PathBuf>,
+    pub wait: Option<u64>,
+    pub ensure: bool,
 }
 
 fn base_dir() -> PathBuf {
@@ -44,16 +64,39 @@ fn base_dir() -> PathBuf {
     crate::config::home().join(".local/share/rorch/mcpfs")
 }
 
-fn state_path() -> PathBuf {
-    base_dir().join("state.json")
+fn mounts_dir() -> PathBuf {
+    base_dir().join("mounts")
 }
 
-fn log_path() -> PathBuf {
-    base_dir().join("mount.log")
+fn logs_dir() -> PathBuf {
+    base_dir().join("logs")
 }
 
-fn mounts_path() -> PathBuf {
+fn wrappers_dir(key: &str) -> PathBuf {
+    base_dir().join("wrappers").join(key)
+}
+
+fn default_mountpoint() -> PathBuf {
     base_dir().join("mnt")
+}
+
+fn state_file(key: &str) -> PathBuf {
+    mounts_dir().join(format!("{key}.json"))
+}
+
+fn log_file(key: &str) -> PathBuf {
+    logs_dir().join(format!("{key}.log"))
+}
+
+/// Stable, file-name-safe key for a mount point. FNV-1a is small, stable and
+/// dependency-free; collision risk is irrelevant for a handful of mounts.
+fn state_key(mountpoint: &Path) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in mountpoint.to_string_lossy().as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
 }
 
 fn opencode_config_path() -> PathBuf {
@@ -66,8 +109,8 @@ fn opencode_config_path() -> PathBuf {
     crate::config::home().join(".config/opencode/opencode.json")
 }
 
-fn read_state() -> Result<Option<State>> {
-    let path = state_path();
+fn read_state(key: &str) -> Result<Option<State>> {
+    let path = state_file(key);
     let text = match fs::read_to_string(&path) {
         Ok(text) => text,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -78,13 +121,48 @@ fn read_state() -> Result<Option<State>> {
     Ok(Some(state))
 }
 
-fn write_state(state: &State) -> Result<()> {
-    let path = state_path();
+fn read_states() -> Result<Vec<(String, State)>> {
+    let dir = mounts_dir();
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err).with_context(|| format!("read {}", dir.display())),
+    };
+    let mut states = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension() != Some(OsStr::new("json")) {
+            continue;
+        }
+        let key = path
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let text = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+        let state: State = serde_json::from_str(&text)
+            .with_context(|| format!("parse {} (remove it by hand if stale)", path.display()))?;
+        states.push((key, state));
+    }
+    states.sort_by(|a, b| a.1.mountpoint.cmp(&b.1.mountpoint));
+    Ok(states)
+}
+
+fn write_state(key: &str, state: &State) -> Result<()> {
+    let path = state_file(key);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     }
     let text = serde_json::to_string_pretty(state)?;
     fs::write(&path, text + "\n").with_context(|| format!("write {}", path.display()))
+}
+
+fn remove_state(key: &str) -> Result<()> {
+    let path = state_file(key);
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err).with_context(|| format!("remove {}", path.display())),
+    }
 }
 
 /// Enabled `mcp.servers` entries that are local stdio servers.
@@ -239,15 +317,14 @@ fn write_wrapper(base: &Path, index: usize, server: &ServerSpec) -> Result<Optio
             server.name
         );
     }
-    let dir = base.join("wrappers");
-    fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+    fs::create_dir_all(base).with_context(|| format!("create {}", base.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
-            .with_context(|| format!("chmod {}", dir.display()))?;
+        fs::set_permissions(base, fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("chmod {}", base.display()))?;
     }
-    let path = dir.join(format!("{index:02}-{}.sh", safe_name(&server.name)));
+    let path = base.join(format!("{index:02}-{}.sh", safe_name(&server.name)));
     let mut body = String::from("#!/bin/sh\n# generated by rorch mcpfs; rebuilt on every mount\n");
     for (key, value) in &server.environment {
         body.push_str("export ");
@@ -291,11 +368,17 @@ fn build_args(base: &Path, mountpoint: &Path, servers: &[ServerSpec]) -> Result<
     Ok(args)
 }
 
-fn process_alive(pid: u32) -> bool {
-    if pid == 0 {
+/// True only for the exact process rorch started; a recycled pid is not ours.
+fn pid_owned(state: &State) -> bool {
+    let Ok(raw) = fs::read(format!("/proc/{}/cmdline", state.pid)) else {
         return false;
-    }
-    Path::new(&format!("/proc/{pid}")).exists()
+    };
+    let argv0 = raw.split(|byte| *byte == 0).next().unwrap_or_default();
+    let argv0 = String::from_utf8_lossy(argv0);
+    argv0 == state.binary
+        || Path::new(argv0.as_ref())
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy() == BINARY_NAME)
 }
 
 fn is_mounted(mountpoint: &Path) -> bool {
@@ -324,40 +407,61 @@ fn tool_count(mountpoint: &Path) -> usize {
         .unwrap_or(0)
 }
 
-fn log_tail(lines: usize) -> String {
-    let text = fs::read_to_string(log_path()).unwrap_or_default();
+fn log_tail(path: &Path, lines: usize) -> String {
+    let text = fs::read_to_string(path).unwrap_or_default();
     let tail: Vec<&str> = text.lines().rev().take(lines).collect();
     tail.into_iter().rev().collect::<Vec<_>>().join("\n")
 }
 
-fn run_fusermount(mountpoint: &Path) -> Result<Output> {
+fn run_fusermount(mountpoint: &Path, lazy: bool) -> Result<Output> {
     let tool = find_on_path("fusermount3")
         .or_else(|| find_on_path("fusermount"))
         .context("fusermount3/fusermount not found; unmount by hand")?;
-    Command::new(tool)
-        .arg("-u")
+    let mut command = Command::new(tool);
+    command.arg("-u");
+    if lazy {
+        command.arg("-z");
+    }
+    command
         .arg("--")
         .arg(mountpoint)
         .output()
         .context("run fusermount")
 }
 
-fn clear_stale(state: State) {
-    if process_alive(state.pid) {
-        let _ = Command::new("kill")
-            .arg("-TERM")
-            .arg(state.pid.to_string())
-            .status();
+/// Unmount, falling back to a lazy unmount for a mount whose daemon died.
+fn detach(mountpoint: &Path) -> Result<()> {
+    if !is_mounted(mountpoint) {
+        return Ok(());
     }
-    if is_mounted(Path::new(&state.mountpoint)) {
-        let _ = run_fusermount(Path::new(&state.mountpoint));
+    let mut last_error = String::new();
+    for lazy in [false, true] {
+        let out = run_fusermount(mountpoint, lazy)?;
+        if !out.status.success() {
+            last_error = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while is_mounted(mountpoint) && Instant::now() < deadline {
+            sleep(POLL);
+        }
+        if !is_mounted(mountpoint) {
+            return Ok(());
+        }
     }
-    let _ = fs::remove_file(state_path());
-    let _ = fs::remove_dir_all(base_dir().join("wrappers"));
+    bail!(
+        "{} is still mounted{}; unmount by hand (`fusermount3 -uz -- {}`)",
+        mountpoint.display(),
+        if last_error.is_empty() {
+            String::new()
+        } else {
+            format!(": {last_error}")
+        },
+        mountpoint.display()
+    )
 }
 
 fn terminate(pid: u32) -> Result<()> {
-    if !process_alive(pid) {
+    if !Path::new(&format!("/proc/{pid}")).exists() {
         return Ok(());
     }
     let status = Command::new("kill")
@@ -368,48 +472,102 @@ fn terminate(pid: u32) -> Result<()> {
     ensure!(status.success(), "kill -TERM {pid} failed");
     let deadline = Instant::now() + Duration::from_secs(8);
     while Instant::now() < deadline {
-        if !process_alive(pid) {
+        if !Path::new(&format!("/proc/{pid}")).exists() {
             return Ok(());
         }
-        sleep(Duration::from_millis(150));
+        sleep(POLL);
     }
     let _ = Command::new("kill")
         .arg("-KILL")
         .arg(pid.to_string())
         .status();
     sleep(Duration::from_millis(300));
-    ensure!(!process_alive(pid), "process {pid} survived SIGKILL");
+    ensure!(
+        !Path::new(&format!("/proc/{pid}")).exists(),
+        "process {pid} survived SIGKILL"
+    );
     Ok(())
 }
 
+fn clear_stale(key: &str, state: &State) -> Result<()> {
+    if pid_owned(state) {
+        terminate(state.pid)?;
+    }
+    detach(Path::new(&state.mountpoint))?;
+    remove_state(key)?;
+    let _ = fs::remove_dir_all(wrappers_dir(key));
+    Ok(())
+}
+
+fn mount_is_live(state: &State) -> bool {
+    pid_owned(state) && is_mounted(Path::new(&state.mountpoint))
+}
+
+fn resolve_mountpoint(path: PathBuf) -> Result<PathBuf> {
+    let absolute = if path.is_absolute() {
+        path
+    } else {
+        std::env::current_dir()
+            .context("current directory")?
+            .join(path)
+    };
+    let parent = absolute.parent().context("mount point needs a parent")?;
+    fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+    let parent =
+        fs::canonicalize(parent).with_context(|| format!("resolve {}", parent.display()))?;
+    let name = absolute
+        .file_name()
+        .context("mount point needs a directory name")?;
+    Ok(parent.join(name))
+}
+
 /// Mount the selected MCP servers and wait until the catalog is visible.
-pub fn mount(
-    only: Vec<String>,
-    mountpoint: Option<PathBuf>,
-    binary: Option<PathBuf>,
-) -> Result<()> {
-    let binary = find_binary(binary)?;
-    if let Some(state) = read_state()? {
-        if process_alive(state.pid) {
+pub fn mount(opts: MountOptions) -> Result<()> {
+    let cfg = Config::load();
+    let only = if opts.only.is_empty() {
+        cfg.mcpfs.servers.clone()
+    } else {
+        opts.only
+    };
+    let wait = opts.wait.unwrap_or(cfg.mcpfs.wait);
+
+    let mountpoint = resolve_mountpoint(match opts.mountpoint {
+        Some(path) => path,
+        None if !cfg.mcpfs.mountpoint.trim().is_empty() => {
+            PathBuf::from(cfg.mcpfs.mountpoint.trim())
+        }
+        None => default_mountpoint(),
+    })?;
+    let key = state_key(&mountpoint);
+
+    if let Some(state) = read_state(&key)? {
+        if mount_is_live(&state) {
+            if opts.ensure {
+                println!(
+                    "already mounted at {} (pid {})",
+                    state.mountpoint, state.pid
+                );
+                return Ok(());
+            }
             bail!(
-                "mcpfs is already mounted at {} (pid {}); run `rorch mcpfs umount` first",
+                "mcpfs is already mounted at {} (pid {}); run `rorch mcpfs umount --mountpoint {}` first",
                 state.mountpoint,
-                state.pid
+                state.pid,
+                state.mountpoint
             );
         }
         eprintln!("mcpfs: clearing stale state for pid {}", state.pid);
-        clear_stale(state);
+        clear_stale(&key, &state)?;
     }
 
-    let config = opencode_config_path();
-    let servers = select_servers(load_servers(&config)?, &only)?;
-    let mountpoint = mountpoint.unwrap_or_else(mounts_path);
-    fs::create_dir_all(&mountpoint).with_context(|| format!("create {}", mountpoint.display()))?;
-    let mountpoint = fs::canonicalize(&mountpoint)
-        .with_context(|| format!("resolve {}", mountpoint.display()))?;
     if is_mounted(&mountpoint) {
-        bail!("{} is already a mount point", mountpoint.display());
+        bail!(
+            "{} is already a mount point not managed by rorch; unmount it with `fusermount3 -uz -- {}`",
+            mountpoint.display(),
+            mountpoint.display()
+        );
     }
+    fs::create_dir_all(&mountpoint).with_context(|| format!("create {}", mountpoint.display()))?;
     if fs::read_dir(&mountpoint)
         .map(|mut entries| entries.next().is_some())
         .unwrap_or(false)
@@ -420,11 +578,19 @@ pub fn mount(
         );
     }
 
-    let base = base_dir();
-    let args = build_args(&base, &mountpoint, &servers)?;
-    fs::create_dir_all(&base).with_context(|| format!("create {}", base.display()))?;
+    let binary = opts.binary.or_else(|| {
+        let configured = cfg.mcpfs.binary.trim();
+        (!configured.is_empty()).then(|| PathBuf::from(configured))
+    });
+    let binary = find_binary(binary)?;
+    let servers = select_servers(load_servers(&opencode_config_path())?, &only)?;
+
+    let wrappers = wrappers_dir(&key);
+    let args = build_args(&wrappers, &mountpoint, &servers)?;
+    fs::create_dir_all(logs_dir()).with_context(|| format!("create {}", logs_dir().display()))?;
+    let log_path = log_file(&key);
     let log =
-        fs::File::create(log_path()).with_context(|| format!("create {}", log_path().display()))?;
+        fs::File::create(&log_path).with_context(|| format!("create {}", log_path.display()))?;
     let mut child = Command::new(&binary)
         .args(&args)
         .stdin(Stdio::null())
@@ -444,40 +610,48 @@ pub fn mount(
             .map(|elapsed| elapsed.as_secs())
             .unwrap_or(0),
         binary: binary.display().to_string(),
-        log: log_path().display().to_string(),
+        log: log_path.display().to_string(),
+        wait,
     };
-    write_state(&state)?;
+    write_state(&key, &state)?;
 
-    let deadline = Instant::now() + READY_TIMEOUT;
-    let mut exited = None;
-    while Instant::now() < deadline && exited.is_none() {
-        match child.try_wait().context("poll mcpfs")? {
-            Some(status) => exited = Some(status),
-            None if is_mounted(&mountpoint) && catalog_ready(&mountpoint) => break,
-            None => sleep(Duration::from_millis(200)),
+    if wait > 0 {
+        let deadline = Instant::now() + Duration::from_secs(wait);
+        let mut exited = None;
+        while Instant::now() < deadline && exited.is_none() {
+            match child.try_wait().context("poll mcpfs")? {
+                Some(status) => exited = Some(status),
+                None if is_mounted(&mountpoint) && catalog_ready(&mountpoint) => break,
+                None => sleep(POLL),
+            }
         }
-    }
-
-    if let Some(status) = exited {
-        let _ = fs::remove_file(state_path());
-        let _ = fs::remove_dir_all(base.join("wrappers"));
-        let tail = log_tail(20);
-        bail!(
-            "mcpfs exited with {status} before the catalog was ready\n{tail}\nlog: {}",
-            log_path().display()
-        );
-    }
-    if !is_mounted(&mountpoint) || !catalog_ready(&mountpoint) {
+        if let Some(status) = exited {
+            let _ = remove_state(&key);
+            let _ = fs::remove_dir_all(&wrappers);
+            let tail = log_tail(&log_path, 20);
+            bail!(
+                "mcpfs exited with {status} before the catalog was ready\n{tail}\nlog: {}",
+                log_path.display()
+            );
+        }
+        if !is_mounted(&mountpoint) || !catalog_ready(&mountpoint) {
+            println!(
+                "mount started (pid {}) at {}",
+                state.pid,
+                mountpoint.display()
+            );
+            eprintln!(
+                "mcpfs: warning: catalog not ready after {wait}s; discovery may still be running\n\
+                 mcpfs: check `rorch mcpfs status` and {}",
+                log_path.display()
+            );
+            return Ok(());
+        }
+    } else {
         println!(
-            "mount started (pid {}) at {}",
+            "mount started (pid {}) at {} (not waiting)",
             state.pid,
             mountpoint.display()
-        );
-        eprintln!(
-            "mcpfs: warning: catalog not ready after {}s; discovery may still be running\n\
-             mcpfs: check `rorch mcpfs status` and {}",
-            READY_TIMEOUT.as_secs(),
-            log_path().display()
         );
         return Ok(());
     }
@@ -485,92 +659,141 @@ pub fn mount(
     println!("mounted {} (pid {})", mountpoint.display(), state.pid);
     println!("servers: {}", state.servers.join(", "));
     println!("tools: {}", tool_count(&mountpoint));
-    println!("log: {}", log_path().display());
+    println!("log: {}", log_path.display());
     Ok(())
 }
 
-/// Report the mount, the process and whether the mount point is live.
-pub fn status(json_out: bool) -> Result<()> {
-    let Some(state) = read_state()? else {
+/// Report every managed mount; exit 1 when one is stale.
+pub fn status(json_out: bool, fix: bool) -> Result<()> {
+    if fix {
+        return status_fix(json_out);
+    }
+    let states = read_states()?;
+    if states.is_empty() {
         if json_out {
-            println!("{}", serde_json::json!({"mounted": false}));
+            println!("{}", serde_json::json!({"mounts": []}));
         } else {
             println!("mcpfs: not mounted");
         }
         return Ok(());
-    };
-    let alive = process_alive(state.pid);
-    let mounted = is_mounted(Path::new(&state.mountpoint));
-    if json_out {
-        println!(
-            "{}",
-            serde_json::json!({
-                "mounted": mounted && alive,
-                "process_alive": alive,
-                "pid": state.pid,
-                "mountpoint": state.mountpoint,
-                "servers": state.servers,
-                "started_at": state.started_at,
-                "binary": state.binary,
-                "log": state.log,
-                "tools": if mounted { tool_count(Path::new(&state.mountpoint)) } else { 0 },
-            })
-        );
-        return Ok(());
     }
-    println!(
-        "mcpfs: {} (pid {}{})",
-        state.mountpoint,
-        state.pid,
-        if alive { "" } else { ", dead" }
-    );
-    println!("servers: {}", state.servers.join(", "));
-    println!(
-        "mount: {} · catalog: {}",
-        if mounted { "live" } else { "missing" },
-        if mounted && catalog_ready(Path::new(&state.mountpoint)) {
-            format!("{} tools", tool_count(Path::new(&state.mountpoint)))
+    let mut mounts = Vec::new();
+    let mut stale = Vec::new();
+    for (_, state) in &states {
+        let alive = pid_owned(state);
+        let mounted = is_mounted(Path::new(&state.mountpoint));
+        let live = alive && mounted;
+        let tools = if mounted {
+            tool_count(Path::new(&state.mountpoint))
         } else {
-            "not ready".to_string()
+            0
+        };
+        if !live {
+            stale.push(state.mountpoint.clone());
         }
-    );
-    println!("log: {}", state.log);
-    if !alive || !mounted {
-        println!("hint: run `rorch mcpfs umount` to clear the stale state");
+        mounts.push(serde_json::json!({
+            "mounted": live,
+            "process_alive": alive,
+            "pid": state.pid,
+            "mountpoint": state.mountpoint,
+            "servers": state.servers,
+            "started_at": state.started_at,
+            "binary": state.binary,
+            "log": state.log,
+            "tools": tools,
+        }));
+        if !json_out {
+            println!(
+                "mcpfs: {} (pid {}{})",
+                state.mountpoint,
+                state.pid,
+                if alive { "" } else { ", dead" }
+            );
+            println!("servers: {}", state.servers.join(", "));
+            println!(
+                "mount: {} · catalog: {}",
+                if mounted { "live" } else { "missing" },
+                if mounted && catalog_ready(Path::new(&state.mountpoint)) {
+                    format!("{tools} tools")
+                } else {
+                    "not ready".to_string()
+                }
+            );
+            println!("log: {}", state.log);
+            if !json_out {
+                println!();
+            }
+        }
+    }
+    if json_out {
+        println!("{}", serde_json::json!({ "mounts": mounts }));
+    }
+    if !stale.is_empty() {
+        bail!(
+            "stale mount(s): {}; run `rorch mcpfs status --fix`",
+            stale.join(", ")
+        );
     }
     Ok(())
 }
 
-/// Stop the mount process, force an unmount if it lingers, and drop the state.
-pub fn umount() -> Result<()> {
-    let Some(state) = read_state()? else {
-        bail!(
-            "mcpfs is not mounted (no state at {})",
-            state_path().display()
-        );
-    };
-    let mountpoint = PathBuf::from(&state.mountpoint);
-    terminate(state.pid)?;
-    if is_mounted(&mountpoint) {
-        let out = run_fusermount(&mountpoint)?;
-        ensure!(
-            out.status.success(),
-            "fusermount failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
+fn status_fix(json_out: bool) -> Result<()> {
+    let states = read_states()?;
+    let mut restarted = 0;
+    for (_, state) in states {
+        if mount_is_live(&state) {
+            continue;
+        }
+        eprintln!("mcpfs: restarting {}", state.mountpoint);
+        mount(MountOptions {
+            only: state.servers.clone(),
+            mountpoint: Some(PathBuf::from(&state.mountpoint)),
+            binary: Some(PathBuf::from(&state.binary)),
+            wait: Some(state.wait),
+            ensure: true,
+        })?;
+        restarted += 1;
     }
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while is_mounted(&mountpoint) && Instant::now() < deadline {
-        sleep(Duration::from_millis(100));
+    if restarted == 0 {
+        println!("mcpfs: all mounts are live");
     }
-    ensure!(
-        !is_mounted(&mountpoint),
-        "{} is still mounted; try `fusermount3 -uz -- {}`",
-        mountpoint.display(),
-        mountpoint.display()
-    );
-    fs::remove_file(state_path()).with_context(|| format!("remove {}", state_path().display()))?;
-    let _ = fs::remove_dir_all(base_dir().join("wrappers"));
+    status(json_out, false)
+}
+
+/// Stop one or all managed mounts and drop their state and wrappers.
+pub fn umount(mountpoint: Option<PathBuf>, all: bool) -> Result<()> {
+    let mut targets = read_states()?;
+    ensure!(!targets.is_empty(), "mcpfs is not mounted");
+    if !all {
+        if let Some(wanted) = mountpoint {
+            let wanted = fs::canonicalize(&wanted).unwrap_or(wanted);
+            targets.retain(|(_, state)| Path::new(&state.mountpoint) == wanted.as_path());
+            ensure!(
+                !targets.is_empty(),
+                "no managed mount at {}",
+                wanted.display()
+            );
+        } else {
+            ensure!(
+                targets.len() == 1,
+                "multiple mounts; pass --mountpoint or --all"
+            );
+        }
+    }
+    for (key, state) in targets {
+        stop(&key, &state)?;
+    }
+    Ok(())
+}
+
+fn stop(key: &str, state: &State) -> Result<()> {
+    let mountpoint = Path::new(&state.mountpoint);
+    if pid_owned(state) {
+        terminate(state.pid)?;
+    }
+    detach(mountpoint)?;
+    remove_state(key)?;
+    let _ = fs::remove_dir_all(wrappers_dir(key));
     println!("unmounted {}", mountpoint.display());
     Ok(())
 }
@@ -633,5 +856,28 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let args = build_args(dir.path(), Path::new("/tmp/mnt"), &[server("plain", &[])]).unwrap();
         assert_eq!(&args[6..], &["/bin/mcp", "--flag value"]);
+    }
+
+    #[test]
+    fn state_keys_are_stable_and_path_specific() {
+        let first = state_key(Path::new("/home/u/mcpfs/mnt"));
+        assert_eq!(first, state_key(Path::new("/home/u/mcpfs/mnt")));
+        assert_ne!(first, state_key(Path::new("/home/u/other/mnt")));
+        assert_eq!(first.len(), 16);
+        assert!(first.chars().all(|ch| ch.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn a_recycled_pid_is_not_owned() {
+        let state = State {
+            pid: std::process::id(),
+            mountpoint: "/tmp/mnt".into(),
+            servers: vec![],
+            started_at: 0,
+            binary: "/home/u/mcpfs/target/release/mcpfs-fusefs".into(),
+            log: String::new(),
+            wait: 1,
+        };
+        assert!(!pid_owned(&state));
     }
 }
