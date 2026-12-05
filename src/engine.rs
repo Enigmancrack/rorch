@@ -5,6 +5,7 @@
 //! normalized rows so a crash can be resumed without duplicating a writer.
 
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -203,7 +204,9 @@ impl Engine {
             if state.tasks.is_empty() {
                 self.print_phase("plan");
                 self.store.set_phase(&state.run_id, "plan").await?;
-                state.tasks = self.plan(state).await?;
+                state.tasks = self
+                    .with_heartbeat("plan (brain)", self.plan(state))
+                    .await?;
                 self.store
                     .save_tasks(&state.run_id, state.round, &state.tasks)
                     .await?;
@@ -247,7 +250,6 @@ impl Engine {
                             result.session_id.as_deref(),
                         )
                         .await?;
-                    self.print_result(&result);
                     if let Some(task) = &task
                         && task.kind == "answer"
                     {
@@ -269,7 +271,9 @@ impl Engine {
 
             self.store.set_phase(&state.run_id, "synth").await?;
             self.print_phase("synthesis");
-            state.synthesis = self.synthesize(state).await;
+            state.synthesis = self
+                .with_heartbeat("synthesis (brain)", self.synthesize(state))
+                .await;
             self.store
                 .set_synthesis(&state.run_id, &state.synthesis)
                 .await?;
@@ -285,7 +289,9 @@ impl Engine {
 
             self.store.set_phase(&state.run_id, "verify").await?;
             self.print_phase("verify");
-            let verdict = self.verify(state).await;
+            let verdict = self
+                .with_heartbeat("verify (brain)", self.verify(state))
+                .await;
             state.verdict = Some(verdict.verdict.clone());
             state.issues = verdict.issues.clone();
             state.rounds += 1;
@@ -461,7 +467,27 @@ impl Engine {
                 joined = set.join_next() => {
                     match joined {
                         None => break,
-                        Some(Ok(result)) => results.push(result),
+                        Some(Ok(result)) => {
+                            if self.stream {
+                                let mark = if result.ok {
+                                    "✅".green().to_string()
+                                } else {
+                                    "❌".red().to_string()
+                                };
+                                let head = result
+                                    .output
+                                    .lines()
+                                    .find(|line| {
+                                        !line.starts_with("[session")
+                                            && !line.starts_with("[agent")
+                                    })
+                                    .unwrap_or("(no output)");
+                                let head: String = head.chars().take(80).collect();
+                                println!("  {mark} {} {}: {head}", result.task_id.bold(), result.role);
+                                let _ = std::io::Write::flush(&mut std::io::stdout());
+                            }
+                            results.push(result);
+                        }
                         Some(Err(err)) => {
                             eprintln!("[rorch] worker task panicked: {err}");
                         }
@@ -741,28 +767,34 @@ impl Engine {
             .await;
     }
 
-    fn print_phase(&self, label: &str) {
-        if self.stream {
-            println!("{} {label}", "▶".cyan());
+    /// Print a heartbeat every 10 s while a long brain call is in flight, so the
+    /// stream never looks dead during plan, synthesis or verify.
+    async fn with_heartbeat<F, T>(&self, label: &str, fut: F) -> T
+    where
+        F: Future<Output = T>,
+    {
+        let mut tick = tokio::time::interval(Duration::from_secs(10));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        tick.tick().await;
+        let started = std::time::Instant::now();
+        let mut fut = std::pin::pin!(fut);
+        loop {
+            tokio::select! {
+                out = &mut fut => return out,
+                _ = tick.tick() => {
+                    if self.stream {
+                        println!("  · {label} {}s", started.elapsed().as_secs());
+                    }
+                }
+            }
         }
     }
 
-    fn print_result(&self, result: &TaskResult) {
-        if !self.stream {
-            return;
+    fn print_phase(&self, label: &str) {
+        if self.stream {
+            println!("{} {label}", "▶".cyan());
+            let _ = std::io::Write::flush(&mut std::io::stdout());
         }
-        let head = result
-            .output
-            .lines()
-            .find(|line| !line.starts_with("[session") && !line.starts_with("[agent"))
-            .unwrap_or("(no output)");
-        let head: String = head.chars().take(90).collect();
-        let mark = if result.ok {
-            "✅".green().to_string()
-        } else {
-            "❌".red().to_string()
-        };
-        println!("  {mark} {} {}: {head}", result.task_id.bold(), result.role);
     }
 }
 

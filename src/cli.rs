@@ -323,6 +323,7 @@ async fn run_command(
         brain.clone(),
         bus.clone(),
         live.clone(),
+        stream,
     ));
     let engine = Engine::new(
         cfg.clone(),

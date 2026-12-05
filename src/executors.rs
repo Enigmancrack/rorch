@@ -1,7 +1,8 @@
 //! Executors: how one task is actually carried out.
 //!
 //! `session` (default) creates a real child session through the server API, so it is
-//! visible in the TUI panel; `subagent` runs `opencode run --format json` headless;
+//! visible in the TUI panel; `subagent` also creates a child session first and runs the
+//! CLI in it, so workers stay visible instead of disappearing from the session list;
 //! `tools` is a small read-only ReAct loop; `llm` is one text call.
 
 use std::collections::HashSet;
@@ -18,6 +19,7 @@ use crate::bus::Bus;
 use crate::config::Config;
 use crate::model::{RunState, Task, TaskResult};
 use crate::tools;
+use owo_colors::OwoColorize;
 
 const ROLE_BRIEFS: [(&str, &str); 6] = [
     (
@@ -59,6 +61,7 @@ pub struct RealWorker {
     brain: Arc<dyn Brain>,
     bus: Arc<Bus>,
     live: LiveSessions,
+    stream: bool,
 }
 
 impl RealWorker {
@@ -68,6 +71,7 @@ impl RealWorker {
         brain: Arc<dyn Brain>,
         bus: Arc<Bus>,
         live: LiveSessions,
+        stream: bool,
     ) -> Self {
         Self {
             cfg,
@@ -75,6 +79,7 @@ impl RealWorker {
             brain,
             bus,
             live,
+            stream,
         }
     }
 
@@ -171,6 +176,15 @@ impl RealWorker {
                 return self.error(task, state, format!("session create failed: {err}"));
             }
         };
+        if self.stream {
+            println!(
+                "  ▶ {} {} · {} · {}",
+                task.id.bold(),
+                task.role,
+                session.bold(),
+                title
+            );
+        }
         self.live.lock().await.insert(session.clone());
         if let Err(err) = self.api.prompt(&session, &prompt).await {
             self.live.lock().await.remove(&session);
@@ -233,24 +247,55 @@ impl RealWorker {
         }
     }
 
+    async fn release_session(&self, session: &Option<String>, delete: bool) {
+        if let Some(id) = session {
+            self.live.lock().await.remove(id);
+            if delete {
+                let _ = self.api.delete_session(id).await;
+            }
+        }
+    }
+
     async fn run_subagent(&self, task: &Task, state: &RunState) -> TaskResult {
         let agent = self.cfg.agent_for(&task.role);
+        let title = self
+            .cfg
+            .title_for(&agent, &task.role, &task.id, &task.brief, &state.run_id);
+        let parent = self.cfg.parent_session();
         let brief = self.brief(task, state).await;
+
+        // Create the session up front so the worker is a child of the current
+        // session in the TUI instead of an invisible headless run.
+        let session = if parent.is_empty() {
+            None
+        } else {
+            match self.api.create_session(&parent, &title, &agent, None).await {
+                Ok(id) => {
+                    self.live.lock().await.insert(id.clone());
+                    Some(id)
+                }
+                Err(err) => {
+                    return self.error(task, state, format!("child session create failed: {err}"));
+                }
+            }
+        };
+
+        if session.is_none() {
+            tracing::warn!(
+                "no parent session (OPENCODE_SESSION_ID unset): worker {agent} runs as a \
+                 top-level session, not a child"
+            );
+        }
+
         let mut cmd = tokio::process::Command::new(&self.cfg.opencode_bin);
-        cmd.arg("run")
-            .arg("--agent")
-            .arg(&agent)
-            .arg("--format")
-            .arg("json")
-            .arg("--archived");
-        if self.cfg.auto_approve {
-            cmd.arg("--auto");
-        }
-        if !self.cfg.subagent_model.is_empty() {
-            cmd.arg("--model").arg(&self.cfg.subagent_model);
-        }
-        cmd.arg(&brief)
-            .current_dir(&self.cfg.workdir)
+        cmd.args(subagent_args(
+            &self.cfg,
+            &agent,
+            &title,
+            session.as_deref(),
+            &brief,
+        ));
+        cmd.current_dir(&self.cfg.workdir)
             .kill_on_drop(true)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
@@ -260,6 +305,7 @@ impl RealWorker {
         let child = match cmd.spawn() {
             Ok(child) => child,
             Err(err) => {
+                self.release_session(&session, true).await;
                 return self.error(
                     task,
                     state,
@@ -272,6 +318,8 @@ impl RealWorker {
         let output = match tokio::time::timeout(timeout, child.wait_with_output()).await {
             Ok(Ok(output)) => output,
             Ok(Err(err)) => {
+                self.release_session(&session, !self.cfg.keep_children)
+                    .await;
                 return self.error(
                     task,
                     state,
@@ -280,6 +328,8 @@ impl RealWorker {
             }
             Err(_) => {
                 kill_group(pid);
+                self.release_session(&session, !self.cfg.keep_children)
+                    .await;
                 return self.error(
                     task,
                     state,
@@ -290,6 +340,8 @@ impl RealWorker {
                 );
             }
         };
+        self.release_session(&session, !self.cfg.keep_children)
+            .await;
         let stdout = String::from_utf8_lossy(&output.stdout).to_string();
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();
         let (mut text, cost, tokens) = parse_jsonl(&stdout);
@@ -309,7 +361,7 @@ impl RealWorker {
             round: state.round,
             cost,
             tokens,
-            ..Default::default()
+            session_id: session,
         }
     }
 
@@ -405,6 +457,37 @@ impl Worker for RealWorker {
     }
 }
 
+fn subagent_args(
+    cfg: &Config,
+    agent: &str,
+    title: &str,
+    session: Option<&str>,
+    brief: &str,
+) -> Vec<String> {
+    let mut args: Vec<String> = vec!["run".into(), "--format".into(), "json".into()];
+    match session {
+        Some(id) => {
+            args.push("--session".into());
+            args.push(id.into());
+        }
+        None => {
+            args.push("--title".into());
+            args.push(title.into());
+        }
+    }
+    args.push("--agent".into());
+    args.push(agent.into());
+    if cfg.auto_approve {
+        args.push("--auto".into());
+    }
+    if !cfg.subagent_model.is_empty() {
+        args.push("--model".into());
+        args.push(cfg.subagent_model.clone());
+    }
+    args.push(brief.into());
+    args
+}
+
 fn parse_jsonl(stdout: &str) -> (String, f64, i64) {
     let mut texts: Vec<String> = Vec::new();
     let mut cost = 0.0f64;
@@ -460,4 +543,37 @@ fn now_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subagent_runs_in_the_child_session_and_is_never_archived() {
+        let cfg = Config::default();
+        let args = subagent_args(&cfg, "explore", "[rorch] t", Some("ses_child"), "do it");
+        assert_eq!(args[0], "run");
+        assert!(
+            args.windows(2)
+                .any(|w| w[0] == "--session" && w[1] == "ses_child")
+        );
+        assert!(!args.iter().any(|a| a == "--archived"));
+        assert!(
+            args.windows(2)
+                .any(|w| w[0] == "--agent" && w[1] == "explore")
+        );
+        assert_eq!(args.last().unwrap(), "do it");
+    }
+
+    #[test]
+    fn subagent_without_parent_is_a_visible_top_level_session() {
+        let cfg = Config::default();
+        let args = subagent_args(&cfg, "explore", "my title", None, "x");
+        assert!(!args.iter().any(|a| a == "--archived"));
+        assert!(
+            args.windows(2)
+                .any(|w| w[0] == "--title" && w[1] == "my title")
+        );
+    }
 }

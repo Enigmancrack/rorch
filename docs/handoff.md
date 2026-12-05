@@ -5,8 +5,8 @@ State of the project for whoever (agent or human) continues next. Companion to
 
 ## Current state
 
-- **Version:** 2.3.0.
-  no GitHub release or tag has been published.
+- **Version:** 2.3.1 on master (subagent-visibility fix); 2.3.0 is the published GitHub release
+  (tag `v2.3.0`, Linux archive + sha256). The 2.3.1 tag is not created yet.
 - **Language:** Rust only, no runtime inside the crate besides a running OpenCode server and
   an OpenAI-compatible brain endpoint.
 - **Code gate:** green — `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
@@ -39,6 +39,10 @@ With a live OpenCode server: `rorch doctor --deep`, then one small
 - Single machine, single user. The store is SQLite WAL; do not put it on a network share.
 - The in-process `tools` executor is read-only by design. Coding happens through
   `session`/`subagent` workers.
+- `subagent` workers need a parent session to appear in the TUI panel; the CLI run gets
+  `--session <child>` and is never archived. Without `OPENCODE_SESSION_ID` it is a visible
+  top-level session, not a child.
+  `session`/`subagent` workers.
 - `model = "auto"` depends on the endpoint exposing `/v1/models`; endpoints without it need an
   explicit model.
 - Verification is model judgement against acceptance criteria, not a formal prover. It is
@@ -69,7 +73,7 @@ viewer gave the prototype, and they need no extra process.
    still panics until it lands.
 2. **Windows/MSRV CI.** Add a matrix job only after reviewing the SIGPIPE and process-group
    code paths; until then the support statement remains Linux-first.
-3. **Publish the release.** Tag 2.3.0 on this commit; the Release workflow builds the Linux
+3. **Publish 2.3.1.** Tag the subagent-visibility fix; the Release workflow builds the Linux
    archive and attaches it with its sha256.
 
 ## Environment assumptions

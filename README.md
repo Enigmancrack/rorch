@@ -141,12 +141,16 @@ concurrent invocation waits instead of racing the state files. Discovery runs on
 slow server delays the whole catalog, and a changed server list needs a remount. Overrides:
 `RORCH_OPENCODE_CONFIG`, `RORCH_MCPFS_HOME`, `RORCH_MCPFS_BIN`.
 
+`rorch` behaviour: `--executor subagent` is no longer archived or invisible; when a parent
+session exists (the normal case inside OpenCode) workers are real child sessions. Without a
+parent they are visible top-level sessions with the configured title.
+
 ## Executors
 
 | `[run] executor` | What it is |
 |---|---|
 | `session` (default) | child session of the current chat via the server API (`parentID`) — visible in the TUI panel, kept after finishing |
-| `subagent` | headless `opencode run --agent … --format json --archived`, killed as a process group on timeout |
+| `subagent` | child session created first, then `opencode run --session <child> --agent … --format json` inside it — also visible in the TUI panel; without a parent it becomes a visible top-level session instead of an archived headless run |
 | `tools` | in-process ReAct over read-only tools (`read_file`, `list_dir`, `grep`, allowlisted `shell`) |
 | `llm` | one text call to the brain, no tools |
 
