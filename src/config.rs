@@ -173,7 +173,7 @@ impl Default for Config {
             subagent_model: String::new(),
             auto_approve: true,
             role_agents: default_role_agents(),
-            title_template: "[rorch] {agent} · {role} · {short}".into(),
+            title_template: "[rorch] {run} · {role} · {short}".into(),
             api_url: String::new(),
             api_password: String::new(),
             keep_children: true,

@@ -4,6 +4,15 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [2.3.1] — 2026-12-05
+
+### Fixed
+
+- `--executor subagent` workers are visible agent sessions again. The CLI run is now created
+  as a child of the current session (`opencode run --session <child>`) instead of a headless
+  `--archived` run, so the TUI panel shows them like `session` workers. Without
+  `OPENCODE_SESSION_ID` the worker becomes a visible top-level session instead of disappearing.
+
 ## [2.3.0] — 2026-12-05
 
 ### Added
