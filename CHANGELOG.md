@@ -4,6 +4,20 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [2.4.1] — 2026-12-06
+
+Two defects the 2.4.0 CI run exposed, both shipped in the same release line.
+
+### Fixed
+- **`tools` shell path jail bypass.** Argument paths were canonicalised against rorch's own
+  working directory instead of the directory the shell runs in, so a relative argument such as
+  `cat ../../../etc/hostname` resolved outside the jail and was allowed whenever the escape
+  happened to land on an existing file. Arguments are now resolved against the shell root and
+  normalised lexically when the target does not exist, so a relative escape is always rejected.
+- **False MSRV.** `rust-version` claimed 1.88 while `rusqlite 0.43` and `uuid 1.29.3` require
+  1.89; the new MSRV job failed on the declaration, not on the code. The floor is now 1.89 in
+  `Cargo.toml`, CI, README and `AGENTS.md`.
+
 ## [2.4.0] — 2026-12-06
 
 A stability release: every finding from the pre-release audit is fixed, the `tools` shell is a

@@ -71,7 +71,7 @@ State at runtime: `~/.local/share/rorch/runs.sqlite` (runs, tasks, results, even
 
 ## Conventions
 
-- Rust 2024 edition, `rust-version = 1.88` (let-chains are used). `anyhow` in the binary,
+- Rust 2024 edition, `rust-version = 1.89` (let-chains are used). `anyhow` in the binary,
   typed errors only where a caller matches on them.
 - All user-visible text is English. Tests assert on it, so changing a message means updating
   `tests/cli.rs` or the spec case that covers it.
@@ -126,5 +126,5 @@ test that opens an old database, never edit an existing migration.
 ## Gates before a release
 
 `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --all-targets`,
-`rust-anything spec check .`, plus the MSRV build (`rustup run 1.88 cargo check`). A release is
+`rust-anything spec check .`, plus the MSRV build (`rustup run 1.89 cargo check`). A release is
 not done until the attached binary reports the new `--version` and the sha256 verifies.

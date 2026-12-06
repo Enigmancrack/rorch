@@ -1,6 +1,6 @@
 //! Read-only tools for in-process workers: no writes, no deletes, bounded output.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -274,9 +274,46 @@ fn sed_writes(script: &str) -> bool {
     false
 }
 
+/// Lexical `..` removal for paths that may not exist; `canonicalize` needs a
+/// real file, so a relative escape would otherwise slip through the jail.
+fn normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let pops = matches!(out.components().next_back(), Some(Component::Normal(_)));
+                if pops {
+                    out.pop();
+                } else {
+                    out.push("..");
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Arguments resolve against the directory the shell actually runs in, not
+/// against rorch's own cwd, so `../../etc/hostname` cannot slip past the jail.
+fn in_jail(arg: &str, cwd: &Path) -> PathBuf {
+    let candidate = PathBuf::from(shellexpand(arg));
+    let absolute = if candidate.is_absolute() {
+        candidate
+    } else {
+        cwd.join(candidate)
+    };
+    absolute
+        .canonicalize()
+        .unwrap_or_else(|_| normalize(&absolute))
+}
+
 /// Every argument that resolves to an existing path must stay inside the allowed
 /// roots; patterns, expressions and numbers are not paths and pass untouched.
 fn check_args(parts: &[String], binary: &str, allowed: &[String]) -> Result<(), ToolError> {
+    let jails = roots(allowed);
+    let jail = jails.first().cloned().unwrap_or_else(|| PathBuf::from("."));
     for (index, arg) in parts.iter().enumerate().skip(1) {
         if arg.starts_with('-') {
             continue;
@@ -292,15 +329,12 @@ fn check_args(parts: &[String], binary: &str, allowed: &[String]) -> Result<(), 
                     "sed scripts that write files are not allowed".into(),
                 ));
             }
-            if index == 1 || !PathBuf::from(shellexpand(arg)).exists() {
+            if index == 1 || !in_jail(arg, &jail).exists() {
                 continue;
             }
         }
-        let candidate = PathBuf::from(shellexpand(arg));
-        let Ok(resolved) = candidate.canonicalize() else {
-            continue;
-        };
-        let within = roots(allowed)
+        let resolved = in_jail(arg, &jail);
+        let within = jails
             .iter()
             .any(|root| resolved == *root || resolved.starts_with(root));
         if !within {
