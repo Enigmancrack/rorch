@@ -7,22 +7,62 @@ on:
 permissions:
   contents: write
 
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
   build:
-    name: build x86_64-linux
+    name: build ${{ matrix.target }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            apt: ""
+          - target: x86_64-unknown-linux-musl
+            apt: musl-tools
+          - target: aarch64-unknown-linux-gnu
+            apt: gcc-aarch64-linux-gnu
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release --locked
-      - run: |
-          strip target/release/rorch
-          tar -czf rorch-x86_64-unknown-linux-gnu.tar.gz -C target/release rorch
-          sha256sum rorch-x86_64-unknown-linux-gnu.tar.gz > rorch-x86_64-unknown-linux-gnu.tar.gz.sha256
+        with:
+          key: ${{ matrix.target }}
+      - name: Cross toolchain
+        if: matrix.apt != ''
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ${{ matrix.apt }}
+      - name: Linker for aarch64
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        run: |
+          echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc" >> "$GITHUB_ENV"
+          echo "CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc" >> "$GITHUB_ENV"
+      - name: Linker for musl
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: echo "CC_x86_64_unknown_linux_musl=musl-gcc" >> "$GITHUB_ENV"
+      - name: Build
+        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Package
+        run: |
+          NAME=rorch-${{ matrix.target }}
+          strip target/${{ matrix.target }}/release/rorch || true
+          tar -czf "$NAME.tar.gz" -C target/${{ matrix.target }}/release rorch
+          sha256sum "$NAME.tar.gz" > "$NAME.tar.gz.sha256"
+      - name: Verify the binary runs and reports this version
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: |
+          got=$(./target/${{ matrix.target }}/release/rorch --version)
+          want="rorch ${GITHUB_REF_NAME#v}"
+          echo "built: $got"
+          test "$got" = "$want"
       - uses: softprops/action-gh-release@v2
         with:
           files: |
-            rorch-x86_64-unknown-linux-gnu.tar.gz
-            rorch-x86_64-unknown-linux-gnu.tar.gz.sha256
+            rorch-${{ matrix.target }}.tar.gz
+            rorch-${{ matrix.target }}.tar.gz.sha256
           generate_release_notes: false

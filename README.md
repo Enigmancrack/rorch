@@ -34,16 +34,30 @@ and a venv. rorch keeps the architecture and drops the fragility.
 ## Install
 
 ```bash
-# from this repo
 git clone https://github.com/Enigmancrack/rorch && cd rorch
-cargo build --release            # target/release/rorch
-install -m755 target/release/rorch ~/.local/bin/rorch
-
-# or from crates.io once published
-cargo install rorch
+./install.sh                      # cargo build --release + install to ~/.local/bin (and the `orch` alias)
 ```
 
-Prebuilt `x86_64-unknown-linux-gnu` binary is attached to every GitHub release.
+`install.sh` is the supported path: it builds with the repo's profile, installs the binary as
+`~/.local/bin/rorch`, points `~/.local/bin/orch` at it and prints the installed version. Run it
+again after every `cargo build` so the installed copy never drifts from `target/release`.
+
+Prebuilt binaries are attached to every GitHub release:
+`rorch-x86_64-unknown-linux-gnu`, `rorch-aarch64-unknown-linux-gnu` and a static
+`rorch-x86_64-unknown-linux-musl`, each with a `.sha256`:
+
+```bash
+curl -LO https://github.com/Enigmancrack/rorch/releases/latest/download/rorch-x86_64-unknown-linux-gnu.tar.gz
+sha256sum -c rorch-x86_64-unknown-linux-gnu.tar.gz.sha256
+tar xzf rorch-x86_64-unknown-linux-gnu.tar.gz && install -m755 rorch ~/.local/bin/rorch
+```
+
+Requirements: Linux (the process-group kill and SIGTERM handling are `cfg(unix)`), Rust `1.88`
+or newer to build, a running OpenCode server (`~/.local/state/opencode/service.json`, or
+`RORCH_API_URL` + `RORCH_API_PASSWORD`) and an OpenAI-compatible brain endpoint for `[llm]
+base_url`. `mcpfs` additionally needs `/dev/fuse`, `fusermount3` and the `mcpfs-fusefs` binary.
+`rorch doctor` checks all of it and exits non-zero when something is missing.
+
 
 ## Quick start
 
@@ -78,7 +92,7 @@ risks with `file:line`).
 | `status` / `logs` / `explain` | stored runs, event log, effective configuration |
 | `trace <id> [--json] [--limit N] [--cursor ID]` | paginated run timeline: events, task states, total duration and usage |
 | `graph [--run <id>]` | the state machine as Mermaid, or one run's tasks with their status |
-| `doctor [--deep]` | config, server, model, ledger; `--deep` runs a real preflight |
+| `doctor [--deep]` | preflight: config validity, `opencode` on `PATH`, service, server, model, writable state dir, ledger, FUSE/mcpfs when configured; **exits 1 on any failure**, `--deep` adds a real model call |
 | `models [--probe-all]` | what the endpoint offers, which model the brain resolved |
 | `cancel <thread-id>` | interrupt every live child session of a run |
 | `prune [--days N]` | drop old runs, bus messages and `[rorch]` child sessions |
@@ -89,6 +103,8 @@ Exit codes: `0` the command ran (the verdict says whether it passed), `1` infras
 error, `2` bad CLI usage. An `unverified` verdict (the brain was unreachable during
 verification) exits `1` only when no task completed; when the workers finished it exits `0`
 with a `WARN` and the acceptance criteria to check by hand — it never claims a pass.
+`--strict` turns that into a hard failure and also refuses to start when the config file had to
+be repaired (bad values are clamped, never silently accepted; `rorch explain` lists the repairs).
 
 ### Brain outage and `--no-brain`
 
@@ -164,8 +180,18 @@ parent they are visible top-level sessions with the configured title.
 |---|---|
 | `session` (default) | child session of the current chat via the server API (`parentID`) — visible in the TUI panel, kept after finishing |
 | `subagent` | child session created first, then `opencode run --session <child> --agent … --format json` inside it — also visible in the TUI panel; without a parent it becomes a visible top-level session instead of an archived headless run |
-| `tools` | in-process ReAct over read-only tools (`read_file`, `list_dir`, `grep`, allowlisted `shell`) |
+| `tools` | in-process ReAct over read-only tools (`read_file`, `list_dir`, `grep`, sandboxed `shell`) |
 | `llm` | one text call to the brain, no tools |
+
+The `tools` shell is not a general shell. The binary must be a bare name from a fixed
+read-only allowlist (`rg`, `grep`, `ls`, `cat`, `head`, `tail`, `wc`, `find`, `file`, `stat`,
+`pwd`, `tree`, `jq`, `sort`, `uniq`, `cut`, `awk`, `sed`, `diff`, `git` with 8 read-only
+subcommands). Shell metacharacters, redirects and command chaining are rejected outright;
+write flags (`find -delete/-exec`, `sed -i` and `w`/`W` scripts, `sort -o`, `tree -o`,
+`rg --pre`, `git --output`) are refused; every path argument is canonicalized and must resolve
+inside `[run] allowed_roots`. It is a guardrail for a cooperative agent, not a container: run
+`rorch` inside a sandbox if you do not trust the model.
+
 
 Role → agent defaults (`[subagent.role_agents]`): `planner→planner`, `researcher→explore`,
 `coder→explore`, `reviewer→code-reviewer`, `tester→e2e-runner`, `writer→doc-updater`.
@@ -244,7 +270,8 @@ or `RORCH_API_URL` / `RORCH_API_PASSWORD`. The parent chat session comes from
 | `src/brain.rs` | HTTP brain with preflight/fallback plus the session brain |
 | `src/executors.rs` | session/subagent/tools/llm workers, process-group kill |
 | `src/bus.rs` | SQLite bus: question/answer/note/handoff |
-| `src/tools.rs` | read-only tools, path jail, shell allowlist |
+| `src/tools.rs` | read-only tools, path jail, sandboxed shell allowlist |
+| `src/deadline.rs` | overflow-safe deadline construction shared by every module |
 | `src/cli.rs` | command surface, `--stream`, `--json`, cancel/logs/prune |
 | `spec/` | spec-first CLI cases (`rust-anything spec check .`) |
 
@@ -253,8 +280,9 @@ or `RORCH_API_URL` / `RORCH_API_PASSWORD`. The parent chat session comes from
 ```bash
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
-cargo test                    # offline tests: API, pipeline, store, bus, tools, config, CLI
-rust-anything spec check .    # spec cases + fmt/clippy/test/unsafe/placeholders
+cargo test --all-targets         # offline tests: API, brain, pipeline, store, bus, tools, config, CLI
+cargo +1.88 check                # MSRV (rust-version in Cargo.toml)
+rust-anything spec check .       # spec cases + fmt/clippy/test/unsafe/placeholders
 ```
 
 ## Working on rorch

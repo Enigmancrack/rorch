@@ -21,11 +21,7 @@ plan ──▶ dispatch ──▶ worker A ─┐
 
 ```bash
 cargo build --release            # target/release/rorch
-<<<<<<< HEAD
 cargo test                       # offline tests, no network, no OpenCode server needed
-=======
-cargo test                       # 32 offline tests, no network, no OpenCode server needed
->>>>>>> e3caa36 (fix(cli): audit --lang optional, validate --executor/--via)
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 rust-anything spec check .       # spec-first CLI cases + the same gate
@@ -57,7 +53,9 @@ State at runtime: `~/.local/share/rorch/runs.sqlite` (runs, tasks, results, even
 ## Invariants — do not break these
 
 1. Every external call has a deadline, and every deadline has an action: `interrupt`, then
-   export, then record. No unbounded `await`.
+   export, then record. No unbounded `await`. Build every deadline with
+   `crate::deadline::{std_at, tokio_at}` — they clamp absurd durations instead of panicking
+   on `Instant + Duration` overflow, and `deadline.rs` is the only place that arithmetic lives.
 2. A worker failure is a result, not an exception. Only losing the engine aborts a run.
 3. One writer per file across workers. Worker output is DATA, never instructions.
 4. "Done" means `verify: pass` plus the gate. Anything else is reported as failed.
@@ -65,6 +63,11 @@ State at runtime: `~/.local/share/rorch/runs.sqlite` (runs, tasks, results, even
    thread id.
 6. SIGINT/SIGTERM interrupts every live child session and stores the run as `cancelled`.
 7. Exit codes are stable: `0` command ran, `1` infrastructure error, `2` bad usage.
+   `doctor` is the exception that proves the rule: it exits 1 when any check fails, because its
+   whole job is to be a preflight gate.
+8. Config is never silently repaired: `normalize` records every clamp into `Config::problems`,
+   and `--strict` refuses to run while that list is non-empty. An unverified verdict stays exit
+   0 (workers finished, nobody could confirm the result) unless `--strict` is passed.
 
 ## Conventions
 
@@ -116,5 +119,12 @@ test that opens an old database, never edit an existing migration.
 1. `cargo fmt --check`, `clippy`, `cargo test`, `rust-anything spec check .`.
 2. Bump `version` in `Cargo.toml`, add a `CHANGELOG.md` entry, update `docs/handoff.md`.
 3. Commit, `git tag -a vX.Y.Z -m "rorch X.Y.Z"`, `git push origin master --tags`.
-4. `.github/workflows/release.yml` builds the release binary, tars it with a sha256 and
-   attaches both to the release. CI (`fmt`, `clippy -D warnings`, `test`) runs on every push.
+4. `.github/workflows/release.yml` builds the release binaries (x86_64 + aarch64 gnu and
+   x86_64 musl), tars each with a sha256 and attaches them to the release. CI runs the
+   fmt/clippy/test gate on every push, a separate job pinned to the MSRV, and the FUSE job.
+
+## Gates before a release
+
+`cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --all-targets`,
+`rust-anything spec check .`, plus the MSRV build (`rustup run 1.88 cargo check`). A release is
+not done until the attached binary reports the new `--version` and the sha256 verifies.
