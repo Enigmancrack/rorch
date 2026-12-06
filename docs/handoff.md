@@ -5,27 +5,29 @@ State of the project for whoever (agent or human) continues next. Companion to
 
 ## Current state
 
-- **Version:** 2.3.1, published as a GitHub release (tag `v2.3.1`, Linux archive + sha256).
+- **Version:** 2.4.0 (tag `v2.4.0`), Linux archives for x86_64-gnu, x86_64-musl and
+  aarch64-gnu, each with a sha256.
 - **Language:** Rust only, no runtime inside the crate besides a running OpenCode server and
   an OpenAI-compatible brain endpoint.
 - **Code gate:** green — `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
-  `cargo test --all-targets`. CI (`.github/workflows/ci.yml`) runs the same gate and a FUSE job
-  that builds the `Enigmancrack/mcpfs` fork, mounts the fixture server, invokes a tool and
-  unmounts.
+  `cargo test --all-targets` (75 tests), `cargo check` on Rust 1.88. CI runs that gate, the MSRV
+  job and a FUSE job that builds the `Enigmancrack/mcpfs` fork, mounts the fixture server,
+  invokes a tool and unmounts.
 - **Spec gate:** `rust-anything spec check .` with six approved CLI cases (the `version` and
   `mcpfs_help` snapshots were approved on 2026-12-05).
-- **Coverage of behaviour:** API client (retry, poll, interrupt, export), full pipeline
-  (pass, replan once, invalid plan fallback, brain-outage plan fallback, unverified verdict,
-  `--no-brain` path, bus questions, resume without re-dispatch), SQLite store and bus
-  round-trip, tool jail and shell allowlist, config precedence and title template, CLI
-  surface, the `mcpfs` mount lifecycle (state, wrappers, clean errors).
+- **Coverage of behaviour:** API client (retry, poll, interrupt, export, bounded bodies), full
+  pipeline (pass, replan once, invalid plan fallback, brain-outage plan fallback, unverified
+  verdict, `--no-brain` path, bus questions, resume without re-dispatch), brain fallback chain,
+  SQLite store, bus round-trip, migration from an old ledger and refusal of a newer one, tool
+  jail and shell sandbox attacks, config precedence and clamping, CLI surface and exit codes,
+  the `mcpfs` mount lifecycle (state, wrappers, clean errors).
 
 ## How to verify a checkout in two minutes
 
 ```bash
 cargo test                        # offline
 cargo build --release
-./target/release/rorch --version  # rorch 2.3.0
+./target/release/rorch --version  # rorch 2.4.0
 ./target/release/rorch graph      # no server needed
 ./target/release/rorch explain    # needs a config, no server needed
 ```
@@ -35,14 +37,17 @@ With a live OpenCode server: `rorch doctor --deep`, then one small
 
 ## Known limitations
 
-- Linux-first: SIGPIPE handling and process-group kill are `cfg(unix)`; Windows is untested.
+- Linux-first: SIGPIPE handling, SIGTERM handling and process-group kill are `cfg(unix)`;
+  Windows is untested.
 - Single machine, single user. The store is SQLite WAL; do not put it on a network share.
-- The in-process `tools` executor is read-only by design. Coding happens through
-  `session`/`subagent` workers.
+- The in-process `tools` executor is read-only by design: the shell is an allowlist plus a path
+  jail, a guardrail against an accidental write, not an isolation boundary. A hostile model
+  shares your UID — run rorch in a sandbox for untrusted input (see `SECURITY.md`). Coding
+  happens through `session`/`subagent` workers.
 - `subagent` workers need a parent session to appear in the TUI panel; the CLI run gets
   `--session <child>` and is never archived. Without `OPENCODE_SESSION_ID` it is a visible
   top-level session, not a child.
-  `session`/`subagent` workers.
+
 - `model = "auto"` depends on the endpoint exposing `/v1/models`; endpoints without it need an
   explicit model.
 - Verification is model judgement against acceptance criteria, not a formal prover. It is
@@ -71,8 +76,10 @@ viewer gave the prototype, and they need no extra process.
 1. **Upstream the mcpfs panic fix.** The local `vfs/src/mcp.rs` patch (missing `directoryRead`
    key) is required for servers advertising the skills extension; a fresh clone of openai/mcpfs
    still panics until it lands.
-2. **Windows/MSRV CI.** Add a matrix job only after reviewing the SIGPIPE and process-group
-   code paths; until then the support statement remains Linux-first.
+2. **Windows support.** MSRV (1.88) is covered by a CI job; Windows still needs the SIGPIPE
+   and process-group code paths reviewed, so the support statement remains Linux-first.
+3. **`doctor --fix`.** Repairs now only report; an opt-in repair path (rewrite a clamped config,
+   restart a stale mcpfs mount) is the obvious next step.
 
 ## Environment assumptions
 
@@ -92,5 +99,8 @@ viewer gave the prototype, and they need no extra process.
 | wrong model used | `src/brain.rs` (`resolve_model`, cache), `rorch models` |
 | bus question never answered | `src/engine.rs` (relay), `src/bus.rs` (mark/find) |
 | child sessions pile up | `[run] keep_children`, `rorch prune`, `retention_days` |
+| run refuses to start with `--strict` | `rorch explain` (repairs list), `src/config.rs` (`clamp_report`) |
+| a worker died without a result | `src/engine.rs` (`run_batch` panic branch), `rorch logs` |
+| deadline panics / absurd timeout | `src/deadline.rs`, the `*_timeout` key in `rorch explain` |
 | `mcpfs mount` exits or the catalog is empty | `~/.local/share/rorch/mcpfs/mount.log`, `rorch mcpfs status`, `src/mcpfs.rs` |
 | `mcpfs-fusefs` panics during discovery | upstream mcpfs `vfs/src/mcp.rs` (see Known limitations) |
