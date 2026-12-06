@@ -38,7 +38,7 @@ fn lock_state() -> Result<StateLock> {
     #[cfg(unix)]
     {
         use std::os::unix::io::AsRawFd;
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = crate::deadline::std_at(Duration::from_secs(10));
         loop {
             // SAFETY: the descriptor belongs to `file`, which outlives the call.
             let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
@@ -481,7 +481,7 @@ fn detach(mountpoint: &Path) -> Result<()> {
         if !out.status.success() {
             last_error = String::from_utf8_lossy(&out.stderr).trim().to_string();
         }
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = crate::deadline::std_at(Duration::from_secs(3));
         while is_mounted(mountpoint) && Instant::now() < deadline {
             sleep(POLL);
         }
@@ -505,29 +505,39 @@ fn terminate(pid: u32) -> Result<()> {
     if !Path::new(&format!("/proc/{pid}")).exists() {
         return Ok(());
     }
-    let status = Command::new("kill")
-        .arg("-TERM")
-        .arg(pid.to_string())
-        .status()
-        .context("send SIGTERM")?;
-    ensure!(status.success(), "kill -TERM {pid} failed");
-    let deadline = Instant::now() + Duration::from_secs(8);
+    ensure!(signal("TERM", pid), "kill -TERM {pid} failed");
+    let deadline = crate::deadline::std_at(Duration::from_secs(8));
     while Instant::now() < deadline {
         if !Path::new(&format!("/proc/{pid}")).exists() {
             return Ok(());
         }
         sleep(POLL);
     }
-    let _ = Command::new("kill")
-        .arg("-KILL")
-        .arg(pid.to_string())
-        .status();
+    let _ = signal("KILL", pid);
     sleep(Duration::from_millis(300));
     ensure!(
         !Path::new(&format!("/proc/{pid}")).exists(),
         "process {pid} survived SIGKILL"
     );
     Ok(())
+}
+
+/// Signal both the direct child and its process group, so MCP servers that
+/// mcpfs spawned do not outlive the mount. Mounts started before the group
+/// change have no dedicated group; the direct signal still reaches them.
+fn signal(sig: &str, pid: u32) -> bool {
+    let direct = Command::new("kill")
+        .arg(format!("-{sig}"))
+        .arg("--")
+        .arg(pid.to_string())
+        .status();
+    let group = Command::new("kill")
+        .arg(format!("-{sig}"))
+        .arg("--")
+        .arg(format!("-{pid}"))
+        .status();
+    matches!(direct, Ok(status) if status.success())
+        || matches!(group, Ok(status) if status.success())
 }
 
 fn clear_stale(key: &str, state: &State) -> Result<()> {
@@ -633,13 +643,19 @@ pub fn mount(opts: MountOptions) -> Result<()> {
     let log_path = log_file(&key);
     let log =
         fs::File::create(&log_path).with_context(|| format!("create {}", log_path.display()))?;
-    let mut child = Command::new(&binary)
-        .args(&args)
+    let mut cmd = Command::new(&binary);
+    cmd.args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::from(
             log.try_clone().context("clone mcpfs log handle")?,
         ))
-        .stderr(Stdio::from(log))
+        .stderr(Stdio::from(log));
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd
         .spawn()
         .with_context(|| format!("start {}", binary.display()))?;
 
@@ -658,7 +674,7 @@ pub fn mount(opts: MountOptions) -> Result<()> {
     write_state(&key, &state)?;
 
     if wait > 0 {
-        let deadline = Instant::now() + Duration::from_secs(wait);
+        let deadline = crate::deadline::std_at(Duration::from_secs(wait));
         let mut exited = None;
         while Instant::now() < deadline && exited.is_none() {
             match child.try_wait().context("poll mcpfs")? {

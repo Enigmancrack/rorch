@@ -204,9 +204,11 @@ impl Engine {
             if state.tasks.is_empty() {
                 self.print_phase("plan");
                 self.store.set_phase(&state.run_id, "plan").await?;
-                state.tasks = self
-                    .with_heartbeat("plan (brain)", self.plan(state))
-                    .await?;
+                let Some(planned) = self.with_heartbeat("plan (brain)", self.plan(state)).await
+                else {
+                    bail!("cancelled");
+                };
+                state.tasks = planned?;
                 self.store
                     .save_tasks(&state.run_id, state.round, &state.tasks)
                     .await?;
@@ -240,7 +242,20 @@ impl Engine {
                 };
                 for result in results {
                     let task = batch.iter().find(|t| t.id == result.task_id).cloned();
-                    self.store.save_result(&state.run_id, &result).await?;
+                    if let Err(err) = self.store.save_result(&state.run_id, &result).await {
+                        // A persistence hiccup must not erase a finished run: the
+                        // result stays in memory and in the event log.
+                        eprintln!("[rorch] could not persist result {}: {err}", result.task_id);
+                        self.event(
+                            &state.run_id,
+                            "dispatch",
+                            "warn",
+                            Some(&result.task_id),
+                            "result not persisted",
+                            Some(&err.to_string()),
+                        )
+                        .await;
+                    }
                     self.store
                         .set_task_status(
                             &state.run_id,
@@ -271,9 +286,13 @@ impl Engine {
 
             self.store.set_phase(&state.run_id, "synth").await?;
             self.print_phase("synthesis");
-            state.synthesis = self
+            let Some(synthesis) = self
                 .with_heartbeat("synthesis (brain)", self.synthesize(state))
-                .await;
+                .await
+            else {
+                bail!("cancelled");
+            };
+            state.synthesis = synthesis;
             self.store
                 .set_synthesis(&state.run_id, &state.synthesis)
                 .await?;
@@ -289,9 +308,12 @@ impl Engine {
 
             self.store.set_phase(&state.run_id, "verify").await?;
             self.print_phase("verify");
-            let verdict = self
+            let Some(verdict) = self
                 .with_heartbeat("verify (brain)", self.verify(state))
-                .await;
+                .await
+            else {
+                bail!("cancelled");
+            };
             state.verdict = Some(verdict.verdict.clone());
             state.issues = verdict.issues.clone();
             state.rounds += 1;
@@ -450,9 +472,14 @@ impl Engine {
                 continue;
             }
             if done.contains(&task.id) {
-                if counts.get(&task.id).copied().unwrap_or(0) == 1
-                    && !self.bus.inbox(&task.id, true).await?.is_empty()
-                {
+                let inbox = match self.bus.inbox(&task.id, true).await {
+                    Ok(inbox) => inbox,
+                    Err(err) => {
+                        eprintln!("[rorch] bus inbox unavailable for {}: {err}", task.id);
+                        Vec::new()
+                    }
+                };
+                if counts.get(&task.id).copied().unwrap_or(0) == 1 && !inbox.is_empty() {
                     self.store
                         .set_task_status(&state.run_id, round, &task.id, "pending", None)
                         .await?;
@@ -475,29 +502,33 @@ impl Engine {
     async fn run_batch(&self, batch: &[Task], state: &RunState) -> Batch {
         let semaphore = Arc::new(Semaphore::new(self.cfg.max_parallel));
         let mut set: JoinSet<TaskResult> = JoinSet::new();
+        // tokio task id -> (task id, role), so a panicked worker can still produce a
+        // failed result instead of leaving its task "running" forever.
+        let mut owners: HashMap<tokio::task::Id, (String, String)> = HashMap::new();
+        let hard_secs = self.cfg.task_timeout.saturating_add(30);
+        let hard_timeout = Duration::from_secs(hard_secs);
         for task in batch {
             let worker = self.worker.clone();
             let snapshot = state.clone();
             let task = task.clone();
             let semaphore = semaphore.clone();
-            let hard_timeout = Duration::from_secs(self.cfg.task_timeout + 30);
-            set.spawn(async move {
+            let owner_id = task.id.clone();
+            let owner_role = task.role.clone();
+            let handle = set.spawn(async move {
                 let _permit = semaphore.acquire_owned().await.ok();
                 match tokio::time::timeout(hard_timeout, worker.run(&task, &snapshot)).await {
                     Ok(result) => result,
                     Err(_) => TaskResult {
                         task_id: task.id.clone(),
                         role: task.role.clone(),
-                        output: format!(
-                            "hard timeout after {}s (executor {})",
-                            snapshot.round, "unknown"
-                        ),
+                        output: format!("hard timeout after {hard_secs}s (executor {})", task.role),
                         ok: false,
                         round: snapshot.round,
                         ..Default::default()
                     },
                 }
             });
+            owners.insert(handle.id(), (owner_id, owner_role));
         }
         let mut results = Vec::new();
         loop {
@@ -507,10 +538,11 @@ impl Engine {
                     self.interrupt_live().await;
                     return Batch::Cancelled;
                 }
-                joined = set.join_next() => {
+                joined = set.join_next_with_id() => {
                     match joined {
                         None => break,
-                        Some(Ok(result)) => {
+                        Some(Ok((id, result))) => {
+                            owners.remove(&id);
                             if self.stream {
                                 let mark = if result.ok {
                                     "✅".green().to_string()
@@ -532,7 +564,19 @@ impl Engine {
                             results.push(result);
                         }
                         Some(Err(err)) => {
+                            // A panicking worker must not leave its task "running" while
+                            // the run is stored as done.
                             eprintln!("[rorch] worker task panicked: {err}");
+                            if let Some((task_id, role)) = owners.remove(&err.id()) {
+                                results.push(TaskResult {
+                                    task_id,
+                                    role,
+                                    output: format!("worker panicked: {err}"),
+                                    ok: false,
+                                    round: state.round,
+                                    ..Default::default()
+                                });
+                            }
                         }
                     }
                 }
@@ -545,7 +589,14 @@ impl Engine {
         if state.consults >= self.cfg.max_consults {
             return Ok(());
         }
-        let questions = self.bus.open_questions().await?;
+        let questions = match self.bus.open_questions().await {
+            Ok(questions) => questions,
+            Err(err) => {
+                // The bus is a convenience channel; losing it must not fail a run.
+                eprintln!("[rorch] bus unavailable while relaying: {err}");
+                return Ok(());
+            }
+        };
         if questions.is_empty() {
             return Ok(());
         }
@@ -572,7 +623,11 @@ impl Engine {
                 state.tasks.push(task.clone());
                 self.store.add_task(&state.run_id, round, &task).await?;
             }
-            self.bus.mark(&question.id, "dispatched").await?;
+            self.bus
+                .mark(&question.id, "dispatched")
+                .await
+                .map_err(|err| eprintln!("[rorch] bus mark failed: {err}"))
+                .ok();
         }
         state.consults += 1;
         self.store
@@ -587,7 +642,8 @@ impl Engine {
             return Ok(());
         }
         if let Some(question) = self.bus.find(&task.reply_to).await? {
-            self.bus
+            if let Err(err) = self
+                .bus
                 .send(
                     &task.id,
                     &question.sender,
@@ -595,8 +651,14 @@ impl Engine {
                     "answer",
                     &question.id,
                 )
-                .await?;
-            self.bus.mark(&question.id, "answered").await?;
+                .await
+            {
+                eprintln!("[rorch] could not deliver answer {}: {err}", task.id);
+                return Ok(());
+            }
+            if let Err(err) = self.bus.mark(&question.id, "answered").await {
+                eprintln!("[rorch] could not mark question {}: {err}", question.id);
+            }
         }
         Ok(())
     }
@@ -678,6 +740,9 @@ impl Engine {
             .map(|r| r.task_id)
             .collect();
         for (id, status, session) in rows {
+            if self.cancel.is_cancelled() {
+                bail!("cancelled");
+            }
             if status != "running" {
                 continue;
             }
@@ -817,8 +882,10 @@ impl Engine {
     }
 
     /// Print a heartbeat every 10 s while a long brain call is in flight, so the
-    /// stream never looks dead during plan, synthesis or verify.
-    async fn with_heartbeat<F, T>(&self, label: &str, fut: F) -> T
+    /// stream never looks dead during plan, synthesis or verify. Returns `None`
+    /// when the run is cancelled mid-call, so a Ctrl-C does not wait out the
+    /// brain's 60 s retry budget.
+    async fn with_heartbeat<F, T>(&self, label: &str, fut: F) -> Option<T>
     where
         F: Future<Output = T>,
     {
@@ -829,7 +896,8 @@ impl Engine {
         let mut fut = std::pin::pin!(fut);
         loop {
             tokio::select! {
-                out = &mut fut => return out,
+                out = &mut fut => return Some(out),
+                _ = self.cancel.cancelled() => return None,
                 _ = tick.tick() => {
                     if self.stream {
                         println!("  · {label} {}s", started.elapsed().as_secs());
