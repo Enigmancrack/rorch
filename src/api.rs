@@ -154,7 +154,11 @@ impl Api {
         timeout: Duration,
     ) -> Result<Value> {
         let url = format!("{}{}", self.base, path);
-        let retries = if method == reqwest::Method::GET { 3 } else { 2 };
+        // Only idempotent requests are retried. A retried POST can create a second
+        // session or a second prompt — two children writing the same files — so the
+        // only safe retry for a POST is an explicit 429 that the server never applied.
+        let idempotent = method == reqwest::Method::GET || method == reqwest::Method::HEAD;
+        let retries = if idempotent { 3 } else { 2 };
         let mut last_error = None;
         for attempt in 0..retries {
             let mut builder = self
@@ -168,7 +172,7 @@ impl Api {
             match builder.send().await {
                 Ok(response) => {
                     let status = response.status();
-                    let text = response.text().await.unwrap_or_default();
+                    let text = read_body(response, method.as_str(), path).await?;
                     if status.is_success() {
                         if text.trim().is_empty() {
                             return Ok(Value::Null);
@@ -185,17 +189,20 @@ impl Api {
                         bail!("{method} {path} not found (HTTP 404)");
                     }
                     let retryable = status.is_server_error() || status.as_u16() == 429;
+                    let safe_retry = idempotent || status.as_u16() == 429;
                     last_error = Some(anyhow!(
                         "{method} {path} HTTP {status}: {}",
                         text.chars().take(300).collect::<String>()
                     ));
-                    if !retryable || attempt + 1 == retries {
+                    if !retryable || !safe_retry || attempt + 1 == retries {
                         break;
                     }
                 }
                 Err(err) => {
                     last_error = Some(anyhow!("{method} {path} transport error: {err}"));
-                    if attempt + 1 == retries {
+                    // A POST transport error is ambiguous: the request may have been
+                    // applied. Never replay it.
+                    if !idempotent || attempt + 1 == retries {
                         break;
                     }
                 }
@@ -369,7 +376,7 @@ impl Api {
         started_ms: i64,
         timeout: Duration,
     ) -> Result<SessionInfo> {
-        let deadline = tokio::time::Instant::now() + timeout;
+        let deadline = crate::deadline::tokio_at(timeout);
         let mut delay_ms = 700u64;
         loop {
             let info = self.info(session).await?;
@@ -404,6 +411,27 @@ impl Api {
         let data = unwrap_data(payload);
         Ok(data.as_array().map(|items| items.len()).unwrap_or(0))
     }
+}
+
+/// Largest response accepted from the OpenCode server. A runaway body is a server
+/// bug, not something to buffer until the machine swaps.
+const MAX_BODY: usize = 16 * 1024 * 1024;
+
+async fn read_body(mut response: reqwest::Response, method: &str, path: &str) -> Result<String> {
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                if buf.len() + chunk.len() > MAX_BODY {
+                    bail!("{method} {path} response larger than {MAX_BODY} bytes");
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(err) => bail!("{method} {path} body read failed: {err}"),
+        }
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
 fn unwrap_data(value: Value) -> Value {
