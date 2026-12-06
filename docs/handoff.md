@@ -15,9 +15,10 @@ State of the project for whoever (agent or human) continues next. Companion to
 - **Spec gate:** `rust-anything spec check .` with six approved CLI cases (the `version` and
   `mcpfs_help` snapshots were approved on 2026-12-05).
 - **Coverage of behaviour:** API client (retry, poll, interrupt, export), full pipeline
-  (pass, replan once, invalid plan fallback, bus questions, resume without re-dispatch),
-  SQLite store and bus round-trip, tool jail and shell allowlist, config precedence and title
-  template, CLI surface, the `mcpfs` mount lifecycle (state, wrappers, clean errors).
+  (pass, replan once, invalid plan fallback, brain-outage plan fallback, unverified verdict,
+  `--no-brain` path, bus questions, resume without re-dispatch), SQLite store and bus
+  round-trip, tool jail and shell allowlist, config precedence and title template, CLI
+  surface, the `mcpfs` mount lifecycle (state, wrappers, clean errors).
 
 ## How to verify a checkout in two minutes
 

@@ -4,6 +4,26 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- `rorch run --no-brain`: skip planning and verification LLM calls entirely, run a local
+  one-task plan and print the acceptance criteria for the operator. Intended for a brain
+  endpoint outage.
+
+### Fixed
+
+- A brain outage no longer kills a run. Planning degrades to one local `coder` task (with the
+  goal and acceptance criteria) and records `planning degraded`; verification that cannot
+  reach a model returns the distinct verdict `unverified` instead of `fail`, so a green wave
+  is not reported as failed. `unverified` exits 1 only when no task completed; otherwise 0
+  with a `WARN` and the acceptance criteria to run.
+- Retryable brain failures (5xx, 408, 429, timeouts, connect errors) are retried for about
+  60 s across all models with exponential backoff and jitter; other 4xx fail fast. Every
+  failed request logs model, status and elapsed time, and is stored as a `warn` event for
+  `rorch logs`.
+
 ## [2.3.1] — 2026-12-05
 
 ### Fixed

@@ -72,6 +72,7 @@ risks with `file:line`).
 | Command | What it does |
 |---|---|
 | `run <goal> -a <criterion>` | plan → parallel dispatch → synthesize → verify |
+| `run ... --no-brain` | outage mode: no LLM plan or verify, one local `coder` task, acceptance printed for the operator |
 | `audit <path>` | structure + build/test/lint + risks, three fixed tasks |
 | `resume <thread-id>` | continue a stored run, skipping finished workers |
 | `status` / `logs` / `explain` | stored runs, event log, effective configuration |
@@ -85,7 +86,19 @@ risks with `file:line`).
 | `mcpfs mount\|status\|umount` | mount enabled MCP servers from the OpenCode config as read-only tool files |
 
 Exit codes: `0` the command ran (the verdict says whether it passed), `1` infrastructure
-error, `2` bad CLI usage.
+error, `2` bad CLI usage. An `unverified` verdict (the brain was unreachable during
+verification) exits `1` only when no task completed; when the workers finished it exits `0`
+with a `WARN` and the acceptance criteria to check by hand — it never claims a pass.
+
+### Brain outage and `--no-brain`
+
+A brain model is retried on 5xx, 408/429 and transport errors for about 60 s across all
+models (exponential backoff with jitter); other 4xx fail fast. Each failed request is logged
+with model, status and elapsed time, and recorded as a `warn` event visible in `rorch logs`.
+A planning outage degrades to one local `coder` task carrying the goal and acceptance
+criteria; a verification outage yields `unverified` instead of a false `fail`.
+`rorch run --no-brain` skips every LLM call up front and uses the same local plan, which is
+the intended mode while the brain endpoint is down.
 
 ### JSON output and usage
 

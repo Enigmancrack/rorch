@@ -266,3 +266,13 @@ fn invalid_via_is_rejected_before_any_run() {
     assert_eq!(out.status.code(), Some(2));
     assert!(text.contains("invalid value 'nope'"), "{text}");
 }
+
+#[test]
+fn run_help_advertises_the_no_brain_flag() {
+    let out = rorch().args(["run", "--help"]).output().unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("--no-brain"), "{text}");
+    assert!(text.contains("--acceptance"), "{text}");
+    assert!(text.contains("--executor"), "{text}");
+}

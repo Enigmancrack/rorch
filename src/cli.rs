@@ -48,6 +48,9 @@ enum Command {
         stream: bool,
         #[arg(long = "json")]
         json_out: bool,
+        /// Skip every brain call: local one-task plan, verification left to the operator.
+        #[arg(long = "no-brain")]
+        no_brain: bool,
     },
     /// Audit a path: structure + build/test/lint + risks with file:line.
     Audit {
@@ -207,6 +210,7 @@ pub async fn main() -> Result<()> {
             via,
             stream,
             json_out,
+            no_brain,
         } => {
             let mut cfg = Config::load();
             if let Some(executor) = executor {
@@ -218,7 +222,10 @@ pub async fn main() -> Result<()> {
             if let Some(via) = via {
                 cfg.via = via.to_ascii_lowercase();
             }
-            run_command(goal, acceptance, thread_id, cfg, stream, json_out, false).await
+            run_command(
+                goal, acceptance, thread_id, cfg, stream, json_out, false, no_brain,
+            )
+            .await
         }
         Command::Audit {
             path,
@@ -256,11 +263,21 @@ pub async fn main() -> Result<()> {
             } else {
                 acceptance
             };
-            run_command(goal, criteria, tid, cfg, !no_stream, json_out, false).await
+            run_command(goal, criteria, tid, cfg, !no_stream, json_out, false, false).await
         }
         Command::Resume { thread_id } => {
             let cfg = Config::load();
-            run_command(String::new(), Vec::new(), thread_id, cfg, true, false, true).await
+            run_command(
+                String::new(),
+                Vec::new(),
+                thread_id,
+                cfg,
+                true,
+                false,
+                true,
+                false,
+            )
+            .await
         }
         Command::Status { limit } => status(limit).await,
         Command::Explain => explain(),
@@ -297,6 +314,7 @@ pub async fn main() -> Result<()> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_command(
     goal: String,
     acceptance: Vec<String>,
@@ -305,6 +323,7 @@ async fn run_command(
     stream: bool,
     json_out: bool,
     resume: bool,
+    no_brain: bool,
 ) -> Result<()> {
     let thread_id = if thread_id.is_empty() {
         short_id()
@@ -315,7 +334,11 @@ async fn run_command(
     let store = Store::open(&config::store_path()).await?;
     let usage_store = store.clone();
     let bus = Arc::new(Bus::open(&thread_id, &config::bus_path()).await?);
-    let brain = brain::make_brain(&cfg, api.clone()).await?;
+    let brain: Arc<dyn Brain> = if no_brain {
+        Arc::new(brain::DisabledBrain)
+    } else {
+        brain::make_brain(&cfg, api.clone()).await?
+    };
     let live: LiveSessions = Arc::new(Mutex::new(HashSet::new()));
     let worker = Arc::new(RealWorker::new(
         cfg.clone(),
@@ -351,7 +374,48 @@ async fn run_command(
     } else {
         print_result(&state);
     }
+    if state.verdict.as_deref() == Some("unverified") {
+        warn_unverified(&state);
+        if !state.any_task_completed() {
+            bail!(
+                "verification was unavailable and no task completed; see `rorch logs {}`",
+                state.run_id
+            );
+        }
+    }
     Ok(())
+}
+
+/// An unverified run is not a pass: say so on stderr and hand the operator the
+/// acceptance criteria to run, whatever the exit code says.
+fn warn_unverified(state: &RunState) {
+    eprintln!(
+        "{}",
+        "WARN verification did not run (brain unavailable): this run is NOT verified."
+            .yellow()
+            .bold()
+    );
+    let completed = state
+        .results_for_round(state.round)
+        .iter()
+        .filter(|result| result.ok)
+        .count();
+    eprintln!(
+        "WARN {completed}/{} task(s) reported success; acceptance is left to the operator.",
+        state.tasks.len()
+    );
+    if state.acceptance.is_empty() {
+        eprintln!("WARN run your own acceptance check for: {}", state.goal);
+    } else {
+        eprintln!("WARN run these acceptance commands yourself:");
+        for criterion in &state.acceptance {
+            eprintln!("  - {criterion}");
+        }
+    }
+    eprintln!(
+        "WARN inspect the evidence with `rorch trace {}`.",
+        state.run_id
+    );
 }
 
 fn banner(cfg: &Config, brain: &dyn Brain, thread_id: &str, resume: bool) {
