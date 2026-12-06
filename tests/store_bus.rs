@@ -2,6 +2,68 @@ use rorch::bus::Bus;
 use rorch::model::{Task, TaskResult};
 use rorch::store::Store;
 
+/// A database written by rorch 2.3.x: no `round`/`synthesis` columns and
+/// `user_version` still 0. Opening it must migrate instead of failing.
+#[tokio::test]
+async fn opening_an_old_ledger_migrates_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("runs.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE runs (
+                 id TEXT PRIMARY KEY,
+                 goal TEXT NOT NULL,
+                 acceptance TEXT NOT NULL DEFAULT '[]',
+                 phase TEXT NOT NULL DEFAULT 'new',
+                 verdict TEXT,
+                 rounds INTEGER NOT NULL DEFAULT 0,
+                 consults INTEGER NOT NULL DEFAULT 0,
+                 error TEXT,
+                 created_at INTEGER NOT NULL,
+                 updated_at INTEGER NOT NULL
+             );
+             INSERT INTO runs (id, goal, created_at, updated_at)
+                 VALUES ('old-run', 'old goal', 1, 1);
+             PRAGMA user_version = 0;",
+        )
+        .unwrap();
+    }
+
+    let store = Store::open(&path).await.unwrap();
+    let runs = store.list_runs(10).await.unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].id, "old-run");
+    // The migrated row must be readable through the new columns.
+    store.set_phase("old-run", "dispatch").await.unwrap();
+    let record = store.load_run("old-run").await.unwrap().unwrap();
+    assert_eq!(record.state.round, 0);
+    assert_eq!(record.state.synthesis, "");
+    let version: i64 = {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap()
+    };
+    assert_eq!(version, 1);
+}
+
+/// A ledger from a newer rorch must be refused, not silently relabelled.
+#[tokio::test]
+async fn a_newer_ledger_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("runs.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch("PRAGMA user_version = 99;").unwrap();
+    }
+    let error = Store::open(&path).await.err().expect("open must fail");
+    let text = format!("{error:#}");
+    assert!(
+        text.contains("newer than this rorch"),
+        "unexpected error: {text}"
+    );
+}
+
 #[tokio::test]
 async fn store_roundtrip_and_prune() {
     let dir = tempfile::tempdir().unwrap();
@@ -69,9 +131,10 @@ async fn store_roundtrip_and_prune() {
     assert!((usage.reported_cost - 0.3).abs() < 1e-9);
     assert_eq!(store.events("run-1", 10).await.unwrap().len(), 0);
 
+    // A zero retention must never wipe the ledger (it is clamped to one day).
     let deleted = store.prune(0).await.unwrap();
-    assert_eq!(deleted, 1);
-    assert!(store.load_run("run-1").await.unwrap().is_none());
+    assert_eq!(deleted, 0, "prune(0) must not delete anything");
+    assert!(store.load_run("run-1").await.unwrap().is_some());
 }
 
 #[tokio::test]
