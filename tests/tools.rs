@@ -80,6 +80,32 @@ async fn shell_paths_outside_roots_are_rejected() {
 }
 
 #[tokio::test]
+async fn relative_paths_resolve_against_the_shell_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+    std::fs::create_dir_all(root.join("sub")).unwrap();
+    std::fs::write(dir.path().join("secret.txt"), "nope\n").unwrap();
+    std::fs::write(root.join("inside.txt"), "ok\n").unwrap();
+    // The allowed root is the nested `root`, so `../secret.txt` leaves the jail
+    // even though it is a perfectly valid file on disk.
+    let nested = vec![root.display().to_string()];
+    for attack in [
+        "cat ../secret.txt",
+        "cat sub/../../secret.txt",
+        "cat ../../../../../../etc/hostname",
+    ] {
+        assert!(
+            tools::shell(attack, &nested).await.is_err(),
+            "should be rejected: {attack}"
+        );
+    }
+    let inside = tools::shell("cat inside.txt", &nested).await.unwrap();
+    assert!(inside.contains("ok"), "{inside}");
+    let dotted = tools::shell("cat sub/../inside.txt", &nested).await;
+    assert!(dotted.is_ok(), "{dotted:?}");
+}
+
+#[tokio::test]
 async fn shell_keeps_quoted_arguments_together() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("a.txt"), "hello world\nbye\n").unwrap();

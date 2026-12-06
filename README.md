@@ -52,7 +52,7 @@ sha256sum -c rorch-x86_64-unknown-linux-gnu.tar.gz.sha256
 tar xzf rorch-x86_64-unknown-linux-gnu.tar.gz && install -m755 rorch ~/.local/bin/rorch
 ```
 
-Requirements: Linux (the process-group kill and SIGTERM handling are `cfg(unix)`), Rust `1.88`
+Requirements: Linux (the process-group kill and SIGTERM handling are `cfg(unix)`), Rust `1.89`
 or newer to build, a running OpenCode server (`~/.local/state/opencode/service.json`, or
 `RORCH_API_URL` + `RORCH_API_PASSWORD`) and an OpenAI-compatible brain endpoint for `[llm]
 base_url`. `mcpfs` additionally needs `/dev/fuse`, `fusermount3` and the `mcpfs-fusefs` binary.
@@ -281,7 +281,7 @@ or `RORCH_API_URL` / `RORCH_API_PASSWORD`. The parent chat session comes from
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test --all-targets         # offline tests: API, brain, pipeline, store, bus, tools, config, CLI
-cargo +1.88 check                # MSRV (rust-version in Cargo.toml)
+cargo +1.89 check                # MSRV (rust-version in Cargo.toml)
 rust-anything spec check .       # spec cases + fmt/clippy/test/unsafe/placeholders
 ```
 

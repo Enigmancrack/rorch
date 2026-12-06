@@ -10,7 +10,7 @@ State of the project for whoever (agent or human) continues next. Companion to
 - **Language:** Rust only, no runtime inside the crate besides a running OpenCode server and
   an OpenAI-compatible brain endpoint.
 - **Code gate:** green — `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
-  `cargo test --all-targets` (75 tests), `cargo check` on Rust 1.88. CI runs that gate, the MSRV
+  `cargo test --all-targets` (76 tests), `cargo check` on Rust 1.89. CI runs that gate, the MSRV
   job and a FUSE job that builds the `Enigmancrack/mcpfs` fork, mounts the fixture server,
   invokes a tool and unmounts.
 - **Spec gate:** `rust-anything spec check .` with six approved CLI cases (the `version` and
@@ -76,7 +76,7 @@ viewer gave the prototype, and they need no extra process.
 1. **Upstream the mcpfs panic fix.** The local `vfs/src/mcp.rs` patch (missing `directoryRead`
    key) is required for servers advertising the skills extension; a fresh clone of openai/mcpfs
    still panics until it lands.
-2. **Windows support.** MSRV (1.88) is covered by a CI job; Windows still needs the SIGPIPE
+2. **Windows support.** MSRV (1.89) is covered by a CI job; Windows still needs the SIGPIPE
    and process-group code paths reviewed, so the support statement remains Linux-first.
 3. **`doctor --fix`.** Repairs now only report; an opt-in repair path (rewrite a clamped config,
    restart a stale mcpfs mount) is the obvious next step.
