@@ -4,10 +4,12 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use async_trait::async_trait;
 use serde_json::json;
 use tokio::sync::Mutex;
 
 use rorch::api::Api;
+use rorch::brain::{Brain, DisabledBrain};
 use rorch::bus::Bus;
 use rorch::engine::Engine;
 use rorch::store::Store;
@@ -16,14 +18,73 @@ use common::{StubBrain, StubWorker};
 
 async fn build(
     cfg: rorch::config::Config,
-    brain: Arc<StubBrain>,
+    brain: Arc<dyn Brain>,
     worker: Arc<StubWorker>,
     bus: Arc<Bus>,
 ) -> Engine {
+    build_with_store(cfg, brain, worker, bus).await.0
+}
+
+async fn build_with_store(
+    cfg: rorch::config::Config,
+    brain: Arc<dyn Brain>,
+    worker: Arc<StubWorker>,
+    bus: Arc<Bus>,
+) -> (Engine, Store) {
     let store = Store::in_memory().await.expect("store");
     let api = Arc::new(Api::new(&cfg).expect("api"));
     let live = Arc::new(Mutex::new(HashSet::new()));
-    Engine::new(cfg, store, bus, api, brain, worker, live, false)
+    let engine = Engine::new(cfg, store.clone(), bus, api, brain, worker, live, false);
+    (engine, store)
+}
+
+/// A brain whose every model is down (the 502 incident).
+struct DownBrain;
+
+#[async_trait]
+impl Brain for DownBrain {
+    async fn ask(&self, _prompt: &str) -> anyhow::Result<String> {
+        anyhow::bail!(
+            "all brain models failed: brain model big-pickle HTTP 502 after 12 ms: bad gateway"
+        )
+    }
+
+    fn label(&self) -> String {
+        "down".into()
+    }
+
+    fn model(&self) -> String {
+        "big-pickle".into()
+    }
+}
+
+/// A brain that plans and synthesises but cannot verify.
+struct VerifyDownBrain;
+
+#[async_trait]
+impl Brain for VerifyDownBrain {
+    async fn ask(&self, prompt: &str) -> anyhow::Result<String> {
+        if prompt.contains("Check the deliverable") {
+            anyhow::bail!(
+                "all brain models failed: brain model big-pickle HTTP 502 after 9 ms: bad gateway"
+            );
+        }
+        if prompt.contains("Merge the worker outputs") {
+            return Ok("# deliverable\nmerged output".into());
+        }
+        Ok(
+            json!({"tasks":[{"id":"t1","role":"researcher","brief":"find facts","depends_on":[]}]})
+                .to_string(),
+        )
+    }
+
+    fn label(&self) -> String {
+        "flaky".into()
+    }
+
+    fn model(&self) -> String {
+        "big-pickle".into()
+    }
 }
 
 #[tokio::test]
@@ -172,4 +233,113 @@ async fn resume_of_finished_run_does_not_rerun_workers() {
         .expect("resume");
     assert_eq!(worker.runs.load(Ordering::SeqCst), before);
     assert_eq!(state.verdict.as_deref(), Some("pass"));
+}
+
+#[tokio::test]
+async fn brain_outage_degrades_planning_instead_of_aborting() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = common::test_cfg(dir.path());
+    let bus = Arc::new(
+        Bus::open("run-down", &dir.path().join("bus.sqlite"))
+            .await
+            .unwrap(),
+    );
+    let worker = Arc::new(StubWorker::new(None));
+    let (engine, store) = build_with_store(cfg, Arc::new(DownBrain), worker.clone(), bus).await;
+
+    let state = engine
+        .run(
+            "build a thing",
+            &["`cargo test` passes".into()],
+            "run-down",
+            false,
+        )
+        .await
+        .expect("a brain outage must not abort the run");
+
+    assert_eq!(state.tasks.len(), 1, "one local task replaces the plan");
+    assert_eq!(state.tasks[0].role, "coder");
+    assert!(state.tasks[0].brief.contains("build a thing"));
+    assert!(state.tasks[0].brief.contains("`cargo test` passes"));
+    assert_eq!(worker.runs.load(Ordering::SeqCst), 1);
+    assert!(state.any_task_completed());
+    assert!(state.all_tasks_completed());
+    assert_eq!(state.verdict.as_deref(), Some("unverified"));
+    assert_eq!(state.rounds, 1, "unverified must not trigger a replan");
+    assert!(!state.verdict.as_deref().unwrap_or_default().eq("fail"));
+
+    let events = store.events("run-down", 100).await.unwrap();
+    assert!(
+        events.iter().any(|line| line.contains("planning degraded")),
+        "run log must note degraded planning: {events:?}"
+    );
+    assert!(
+        events.iter().any(|line| line.contains("HTTP 502")),
+        "run log must carry the brain failure line: {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn verify_outage_reports_unverified_not_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = common::test_cfg(dir.path());
+    let bus = Arc::new(
+        Bus::open("run-verify-down", &dir.path().join("bus.sqlite"))
+            .await
+            .unwrap(),
+    );
+    let worker = Arc::new(StubWorker::new(None));
+    let engine = build(cfg, Arc::new(VerifyDownBrain), worker.clone(), bus).await;
+
+    let state = engine
+        .run("do it", &["it works".into()], "run-verify-down", false)
+        .await
+        .expect("run");
+
+    assert_eq!(state.verdict.as_deref(), Some("unverified"));
+    assert_eq!(
+        state.rounds, 1,
+        "an unreachable verifier is not a failed verdict"
+    );
+    assert!(state.all_tasks_completed());
+    assert!(
+        state.issues.iter().any(|issue| issue.contains("HTTP 502")),
+        "the brain error must reach the issues: {:?}",
+        state.issues
+    );
+    assert!(state.synthesis.starts_with("# deliverable"));
+}
+
+#[tokio::test]
+async fn no_brain_runs_the_local_plan_without_llm_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = common::test_cfg(dir.path());
+    let bus = Arc::new(
+        Bus::open("run-no-brain", &dir.path().join("bus.sqlite"))
+            .await
+            .unwrap(),
+    );
+    let worker = Arc::new(StubWorker::new(None));
+    let (engine, store) = build_with_store(cfg, Arc::new(DisabledBrain), worker.clone(), bus).await;
+
+    let state = engine
+        .run(
+            "fix the build",
+            &["`cargo build` succeeds".into()],
+            "run-no-brain",
+            false,
+        )
+        .await
+        .expect("--no-brain must not abort");
+
+    assert_eq!(state.tasks.len(), 1);
+    assert_eq!(state.tasks[0].role, "coder");
+    assert!(state.tasks[0].brief.contains("`cargo build` succeeds"));
+    assert_eq!(state.verdict.as_deref(), Some("unverified"));
+    assert!(state.all_tasks_completed());
+    let events = store.events("run-no-brain", 100).await.unwrap();
+    assert!(
+        events.iter().any(|line| line.contains("--no-brain")),
+        "the log must say the brain was disabled: {events:?}"
+    );
 }

@@ -307,6 +307,8 @@ impl Engine {
             if self.stream {
                 let label = if verdict.passed() {
                     "PASS".green().to_string()
+                } else if verdict.unverified() {
+                    "UNVERIFIED".yellow().to_string()
                 } else {
                     "FAIL".red().to_string()
                 };
@@ -326,7 +328,7 @@ impl Engine {
             )
             .await;
 
-            if verdict.passed() || state.rounds >= self.cfg.max_rounds {
+            if verdict.passed() || verdict.unverified() || state.rounds >= self.cfg.max_rounds {
                 break;
             }
             self.print_phase("retry (verify failed)");
@@ -359,7 +361,10 @@ impl Engine {
             .replace("{acceptance}", &acceptance)
             .replace("{feedback}", &feedback)
             .replace("{max_tasks}", &self.cfg.max_tasks.to_string());
-        let raw = self.brain.ask(&prompt).await?;
+        let raw = match self.brain.ask(&prompt).await {
+            Ok(raw) => raw,
+            Err(err) => return Ok(self.degraded_plan(state, &err).await),
+        };
         let mut plan = parse_plan(&raw);
         if plan.is_none() {
             eprintln!(
@@ -370,7 +375,10 @@ impl Engine {
                 .replace("{goal}", &state.goal)
                 .replace("{acceptance}", &acceptance)
                 .replace("{max_tasks}", &self.cfg.max_tasks.to_string());
-            plan = parse_plan(&self.brain.ask(&repair).await?);
+            match self.brain.ask(&repair).await {
+                Ok(raw) => plan = parse_plan(&raw),
+                Err(err) => return Ok(self.degraded_plan(state, &err).await),
+            }
         }
         let mut tasks = match plan {
             Some(plan) => plan.tasks,
@@ -382,6 +390,41 @@ impl Engine {
         tasks.truncate(self.cfg.max_tasks);
         tasks = normalise_tasks(&mut tasks, &state.goal);
         Ok(tasks)
+    }
+
+    /// A brain outage must not abort the run: one coder task carries the goal and
+    /// the acceptance criteria, and the log records that planning degraded.
+    async fn degraded_plan(&self, state: &RunState, err: &anyhow::Error) -> Vec<Task> {
+        eprintln!("[rorch] planning degraded: {err}");
+        self.record_brain_failure(&state.run_id, "plan", err).await;
+        self.event(
+            &state.run_id,
+            "plan",
+            "warn",
+            None,
+            "planning degraded: brain unavailable, local plan (one coder task)",
+            None,
+        )
+        .await;
+        let brief = format!(
+            "GOAL:\n{}\n\nACCEPTANCE CRITERIA:\n{}\n\nYou are the only worker. Carry out the goal \
+             directly and report the evidence for every acceptance criterion. Do not assume another \
+             agent will do part of it.",
+            state.goal,
+            acceptance_text(&state.acceptance)
+        );
+        vec![Task::work("t1", "coder", brief)]
+    }
+
+    /// Record one event per failed brain request, so `rorch logs` shows the model,
+    /// the status and the elapsed time of every attempt.
+    async fn record_brain_failure(&self, run: &str, phase: &str, err: &anyhow::Error) {
+        for line in err.to_string().split(" | ") {
+            let line = line.trim();
+            if !line.is_empty() {
+                self.event(run, phase, "warn", None, line, None).await;
+            }
+        }
     }
 
     async fn ready_batch(&self, state: &RunState) -> Result<Vec<Task>> {
@@ -610,10 +653,16 @@ impl Engine {
                     issues: vec!["verification output was not parseable".into()],
                 },
             },
-            Err(err) => Verdict {
-                verdict: "fail".into(),
-                issues: vec![format!("verification call failed: {err}")],
-            },
+            Err(err) => {
+                eprintln!("[rorch] verification unavailable: {err}");
+                self.record_brain_failure(&state.run_id, "verify", &err)
+                    .await;
+                Verdict::unverified_with(vec![
+                    err.to_string(),
+                    "the brain could not check the deliverable; run the acceptance criteria yourself"
+                        .to_string(),
+                ])
+            }
         }
     }
 

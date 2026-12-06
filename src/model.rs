@@ -77,6 +77,18 @@ impl Verdict {
     pub fn passed(&self) -> bool {
         self.verdict == "pass"
     }
+
+    /// The brain could not check the deliverable, so the run is neither a pass nor a failure.
+    pub fn unverified(&self) -> bool {
+        self.verdict == "unverified"
+    }
+
+    pub fn unverified_with(issues: Vec<String>) -> Self {
+        Self {
+            verdict: "unverified".into(),
+            issues,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -125,5 +137,66 @@ impl RunState {
             .filter(|r| r.round == round)
             .map(|r| r.task_id.clone())
             .collect()
+    }
+
+    /// Every task of the current round reported success. Used to decide the exit
+    /// code when verification itself was impossible.
+    pub fn all_tasks_completed(&self) -> bool {
+        let results = self.results_for_round(self.round);
+        !self.tasks.is_empty()
+            && self
+                .tasks
+                .iter()
+                .all(|task| results.iter().any(|r| r.task_id == task.id && r.ok))
+    }
+
+    /// At least one task of the current round reported success.
+    pub fn any_task_completed(&self) -> bool {
+        self.results_for_round(self.round).iter().any(|r| r.ok)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unverified_is_distinct_from_pass_and_fail() {
+        let verdict = Verdict::unverified_with(vec!["brain down".into()]);
+        assert!(verdict.unverified());
+        assert!(!verdict.passed());
+        assert_ne!(verdict.verdict, "fail");
+        assert_eq!(verdict.issues, vec!["brain down".to_string()]);
+        assert!(
+            !Verdict {
+                verdict: "fail".into(),
+                issues: vec![],
+            }
+            .unverified()
+        );
+    }
+
+    #[test]
+    fn all_tasks_completed_needs_an_ok_result_for_every_task() {
+        let mut state = RunState::new("r", "g", vec![]);
+        assert!(!state.all_tasks_completed(), "no tasks is not success");
+        state.tasks = vec![Task::work("t1", "coder", "brief")];
+        assert!(!state.any_task_completed());
+        assert!(!state.all_tasks_completed());
+        state.results = vec![TaskResult {
+            task_id: "t1".into(),
+            role: "coder".into(),
+            output: "done".into(),
+            ok: true,
+            round: 0,
+            ..Default::default()
+        }];
+        assert!(state.all_tasks_completed());
+        state.tasks.push(Task::work("t2", "coder", "brief"));
+        assert!(state.any_task_completed());
+        assert!(
+            !state.all_tasks_completed(),
+            "a missing task is not success"
+        );
     }
 }

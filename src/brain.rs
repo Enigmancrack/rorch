@@ -5,7 +5,7 @@
 //! the current chat) but uses polling instead of the 360 s `wait` endpoint.
 
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
@@ -19,6 +19,76 @@ pub const BRAIN_SYSTEM: &str = "You are the planning brain of an orchestrator. A
 /// Extra preference list tried when `model = "auto"`. Empty by default: the engine's
 /// default model, `[brain] fallback` and the endpoint's own model list are enough.
 const FALLBACK_PREFERENCE: [&str; 0] = [];
+
+/// Total time spent retrying transport failures across every model before giving
+/// up. Sized for a proxy outage (502 for a minute), not for an afternoon.
+const RETRY_BUDGET: Duration = Duration::from_secs(60);
+
+/// First retry delay; doubled per attempt, plus up to 50 % jitter.
+const RETRY_BASE: Duration = Duration::from_millis(500);
+const RETRY_MAX_DELAY: Duration = Duration::from_secs(16);
+
+/// How one failed brain request should be handled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorClass {
+    /// 5xx, 408, 429 or a transport error (timeout, DNS, connect): retry.
+    Retryable,
+    /// Any other 4xx: request, auth or configuration problem; retrying cannot help.
+    Fatal,
+}
+
+pub fn classify_status(status: u16) -> ErrorClass {
+    if (500..600).contains(&status) || status == 408 || status == 429 {
+        ErrorClass::Retryable
+    } else if (400..500).contains(&status) {
+        ErrorClass::Fatal
+    } else {
+        ErrorClass::Retryable
+    }
+}
+
+/// One model's failed request. Kept separate from `anyhow` so the fallback loop
+/// can tell an endpoint-wide auth failure from a model-specific 404.
+#[derive(Debug)]
+struct ModelError {
+    model: String,
+    status: Option<u16>,
+    class: ErrorClass,
+    elapsed: Duration,
+    detail: String,
+}
+
+impl std::fmt::Display for ModelError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let outcome = match self.status {
+            Some(status) => format!("HTTP {status}"),
+            None => "transport error".to_string(),
+        };
+        write!(
+            f,
+            "brain model {} {outcome} after {} ms: {}",
+            self.model,
+            self.elapsed.as_millis(),
+            self.detail
+        )
+    }
+}
+
+impl std::error::Error for ModelError {}
+
+fn jittered_backoff(attempt: u32) -> Duration {
+    let base = RETRY_BASE
+        .saturating_mul(2u32.saturating_pow(attempt.min(5)))
+        .min(RETRY_MAX_DELAY);
+    let spread = (base.as_millis() / 2) as u64;
+    let extra = if spread == 0 {
+        0
+    } else {
+        let seed = now_ms().unsigned_abs() ^ u64::from(attempt).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        seed % spread
+    };
+    base + Duration::from_millis(extra)
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct ToolCall {
@@ -92,7 +162,8 @@ impl HttpBrain {
         messages: &[Value],
         tools: Option<&Value>,
         max_tokens: Option<u32>,
-    ) -> Result<ChatReply> {
+        deadline: Instant,
+    ) -> std::result::Result<ChatReply, ModelError> {
         let mut body = json!({
             "model": model,
             "messages": messages,
@@ -106,42 +177,70 @@ impl HttpBrain {
         if let Some(max) = max_tokens {
             body["max_tokens"] = json!(max);
         }
-        let mut attempt = 0;
+        let mut attempt = 0u32;
         loop {
+            let started = Instant::now();
+            let remaining = deadline.saturating_duration_since(started);
+            // A hanging endpoint must not eat the whole retry budget in one call.
+            let timeout = self.timeout.min(remaining.max(Duration::from_secs(1)));
             let response = self
                 .client
                 .post(format!("{}/chat/completions", self.base_url))
                 .bearer_auth(&self.api_key)
-                .timeout(self.timeout)
+                .timeout(timeout)
                 .json(&body)
                 .send()
                 .await;
-            match response {
+            let elapsed = started.elapsed();
+            let failure = match response {
                 Ok(response) => {
                     let status = response.status();
                     let text = response.text().await.unwrap_or_default();
                     if status.is_success() {
-                        let payload: Value = serde_json::from_str(&text)
-                            .with_context(|| format!("brain returned non-JSON: {}", head(&text)))?;
-                        return parse_chat(&payload);
+                        let payload: Value =
+                            serde_json::from_str(&text).map_err(|_| ModelError {
+                                model: model.to_string(),
+                                status: Some(status.as_u16()),
+                                class: ErrorClass::Retryable,
+                                elapsed,
+                                detail: format!("non-JSON response: {}", head(&text)),
+                            })?;
+                        return parse_chat(&payload).map_err(|err| ModelError {
+                            model: model.to_string(),
+                            status: Some(status.as_u16()),
+                            class: ErrorClass::Retryable,
+                            elapsed,
+                            detail: err.to_string(),
+                        });
                     }
-                    let retryable = status.is_server_error()
-                        || status.as_u16() == 429
-                        || status.as_u16() == 408;
-                    if !retryable || attempt >= 2 {
-                        bail!("brain model {model} HTTP {status}: {}", head(&text));
+                    ModelError {
+                        model: model.to_string(),
+                        status: Some(status.as_u16()),
+                        class: classify_status(status.as_u16()),
+                        elapsed,
+                        detail: head(&text),
                     }
                 }
-                Err(err) => {
-                    if attempt >= 2 {
-                        bail!("brain model {model} transport error: {err}");
-                    }
-                }
+                Err(err) => ModelError {
+                    model: model.to_string(),
+                    status: None,
+                    class: ErrorClass::Retryable,
+                    elapsed,
+                    detail: err.to_string(),
+                },
+            };
+            // One line per failed request: model, status, elapsed. `rorch logs`
+            // additionally records these through the engine's warn events.
+            eprintln!("[rorch] {failure}");
+            if failure.class == ErrorClass::Fatal {
+                return Err(failure);
             }
-            let backoff =
-                Duration::from_millis(400 * (1 << attempt)).min(Duration::from_millis(2_000));
-            attempt += 1;
-            tokio::time::sleep(backoff).await;
+            let delay = jittered_backoff(attempt);
+            attempt = attempt.saturating_add(1);
+            if Instant::now() + delay >= deadline {
+                return Err(failure);
+            }
+            tokio::time::sleep(delay).await;
         }
     }
 
@@ -150,23 +249,34 @@ impl HttpBrain {
         messages: &[Value],
         tools: Option<&Value>,
     ) -> Result<ChatReply> {
+        let deadline = Instant::now() + RETRY_BUDGET;
         let mut errors: Vec<String> = Vec::new();
         for model in self.candidates() {
-            match self.complete(&model, messages, tools, None).await {
+            match self.complete(&model, messages, tools, None, deadline).await {
                 Ok(reply) => return Ok(reply),
-                Err(err) => errors.push(err.to_string()),
+                Err(err) => {
+                    let endpoint_auth =
+                        err.class == ErrorClass::Fatal && matches!(err.status, Some(401 | 403));
+                    errors.push(err.to_string());
+                    if endpoint_auth {
+                        errors.push(
+                            "endpoint rejected the credentials; not trying further models"
+                                .to_string(),
+                        );
+                        break;
+                    }
+                }
             }
         }
-        Err(anyhow!(
-            "all brain models failed: {}",
-            errors.join(" | ").chars().take(800).collect::<String>()
-        ))
+        Err(anyhow!("all brain models failed: {}", errors.join(" | ")))
     }
 
     pub async fn preflight(&self) -> Result<Duration> {
-        let start = std::time::Instant::now();
+        let start = Instant::now();
         let messages = vec![json!({"role":"user","content":"ping"})];
-        self.complete(&self.model, &messages, None, Some(5)).await?;
+        self.complete(&self.model, &messages, None, Some(5), start + self.timeout)
+            .await
+            .map_err(anyhow::Error::new)?;
         Ok(start.elapsed())
     }
 }
@@ -272,6 +382,25 @@ pub async fn make_brain(cfg: &Config, api: Arc<Api>) -> Result<Arc<dyn Brain>> {
         eprintln!("[rorch] via=session without a chat session — falling back to HTTP brain");
     }
     Ok(Arc::new(HttpBrain::new(cfg).await?))
+}
+
+/// Brain for `--no-brain`: every LLM call fails immediately, so the engine uses
+/// its local plan and reports verification as `unverified` without touching a model.
+pub struct DisabledBrain;
+
+#[async_trait]
+impl Brain for DisabledBrain {
+    async fn ask(&self, _prompt: &str) -> Result<String> {
+        bail!("brain disabled by --no-brain")
+    }
+
+    fn label(&self) -> String {
+        "disabled (--no-brain: local plan, verification left to the operator)".to_string()
+    }
+
+    fn model(&self) -> String {
+        "disabled".to_string()
+    }
 }
 
 // --- model discovery -------------------------------------------------------
@@ -470,4 +599,53 @@ fn now_s() -> f64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transport_and_rate_limit_statuses_are_retryable() {
+        for status in [408u16, 429, 500, 502, 503, 504] {
+            assert_eq!(
+                classify_status(status),
+                ErrorClass::Retryable,
+                "HTTP {status} must be retried"
+            );
+        }
+    }
+
+    #[test]
+    fn auth_and_request_errors_are_fatal() {
+        for status in [400u16, 401, 403, 404, 422] {
+            assert_eq!(
+                classify_status(status),
+                ErrorClass::Fatal,
+                "HTTP {status} must fail fast"
+            );
+        }
+    }
+
+    #[test]
+    fn backoff_grows_exponentially_with_bounded_jitter() {
+        for attempt in 0..6 {
+            let delay = jittered_backoff(attempt);
+            let base = RETRY_BASE * 2u32.pow(attempt);
+            assert!(delay >= base, "attempt {attempt}: {delay:?} < {base:?}");
+            assert!(
+                delay <= base + base / 2,
+                "attempt {attempt}: {delay:?} exceeds {base:?} plus jitter"
+            );
+        }
+        let capped = jittered_backoff(9);
+        assert!(capped <= RETRY_MAX_DELAY + RETRY_MAX_DELAY / 2);
+    }
+
+    #[tokio::test]
+    async fn disabled_brain_fails_without_a_model_call() {
+        let err = DisabledBrain.ask("plan").await.unwrap_err();
+        assert!(err.to_string().contains("--no-brain"));
+        assert_eq!(DisabledBrain.model(), "disabled");
+    }
 }
