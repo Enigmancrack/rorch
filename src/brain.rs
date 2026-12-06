@@ -195,7 +195,19 @@ impl HttpBrain {
             let failure = match response {
                 Ok(response) => {
                     let status = response.status();
-                    let text = response.text().await.unwrap_or_default();
+                    let text = match read_body(response).await {
+                        Ok(text) => text,
+                        Err(detail) => {
+                            // Retryable: the endpoint produced an unusable body.
+                            return Err(ModelError {
+                                model: model.to_string(),
+                                status: Some(status.as_u16()),
+                                class: ErrorClass::Retryable,
+                                elapsed,
+                                detail,
+                            });
+                        }
+                    };
                     if status.is_success() {
                         let payload: Value =
                             serde_json::from_str(&text).map_err(|_| ModelError {
@@ -237,7 +249,7 @@ impl HttpBrain {
             }
             let delay = jittered_backoff(attempt);
             attempt = attempt.saturating_add(1);
-            if Instant::now() + delay >= deadline {
+            if crate::deadline::std_at(delay) >= deadline {
                 return Err(failure);
             }
             tokio::time::sleep(delay).await;
@@ -249,9 +261,11 @@ impl HttpBrain {
         messages: &[Value],
         tools: Option<&Value>,
     ) -> Result<ChatReply> {
-        let deadline = Instant::now() + RETRY_BUDGET;
         let mut errors: Vec<String> = Vec::new();
         for model in self.candidates() {
+            // Each model gets its own retry budget. A shared deadline meant the
+            // first model could burn it all and the fallbacks were never tried.
+            let deadline = crate::deadline::std_at(RETRY_BUDGET);
             match self.complete(&model, messages, tools, None, deadline).await {
                 Ok(reply) => return Ok(reply),
                 Err(err) => {
@@ -274,7 +288,8 @@ impl HttpBrain {
     pub async fn preflight(&self) -> Result<Duration> {
         let start = Instant::now();
         let messages = vec![json!({"role":"user","content":"ping"})];
-        self.complete(&self.model, &messages, None, Some(5), start + self.timeout)
+        let deadline = crate::deadline::std_at(self.timeout);
+        self.complete(&self.model, &messages, None, Some(5), deadline)
             .await
             .map_err(anyhow::Error::new)?;
         Ok(start.elapsed())
@@ -522,7 +537,7 @@ pub async fn resolve_model(cfg: &Config) -> (String, String) {
         }
         candidates.push(model);
     }
-    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let deadline = crate::deadline::std_at(Duration::from_secs(20));
     for model in candidates {
         if std::time::Instant::now() >= deadline {
             break;
@@ -585,6 +600,28 @@ fn parse_chat(payload: &Value) -> Result<ChatReply> {
 
 fn head(text: &str) -> String {
     text.chars().take(400).collect()
+}
+
+/// Largest brain response we accept; a runaway body must not swap the machine.
+const MAX_BODY: usize = 16 * 1024 * 1024;
+
+/// Read a response body with a hard cap. Returns the error text instead of a
+/// String when the body is too large or the stream breaks mid-flight.
+async fn read_body(mut response: reqwest::Response) -> std::result::Result<String, String> {
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                if buf.len() + chunk.len() > MAX_BODY {
+                    return Err(format!("response larger than {MAX_BODY} bytes"));
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(err) => return Err(format!("body read failed: {err}")),
+        }
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
 fn now_ms() -> i64 {
