@@ -302,7 +302,7 @@ impl RealWorker {
         #[cfg(unix)]
         cmd.process_group(0);
 
-        let child = match cmd.spawn() {
+        let mut child = match cmd.spawn() {
             Ok(child) => child,
             Err(err) => {
                 self.release_session(&session, true).await;
@@ -313,11 +313,27 @@ impl RealWorker {
                 );
             }
         };
-        let pid = child.id();
+        let mut guard = GroupGuard::new(child.id());
         let timeout = Duration::from_secs(self.cfg.task_timeout);
-        let output = match tokio::time::timeout(timeout, child.wait_with_output()).await {
-            Ok(Ok(output)) => output,
-            Ok(Err(err)) => {
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+        // Read the pipes as they fill and cap what we keep, so a chatty child
+        // cannot grow the process until the OOM killer takes the run with it.
+        let drained = tokio::time::timeout(timeout, async move {
+            let (stdout, stderr) = tokio::join!(
+                read_capped(stdout_pipe, MAX_CHILD_OUTPUT),
+                read_capped(stderr_pipe, MAX_CHILD_OUTPUT)
+            );
+            (child.wait().await, stdout, stderr)
+        })
+        .await;
+        let (status, stdout, stderr) = match drained {
+            Ok((Ok(status), stdout, stderr)) => {
+                guard.disarm();
+                (status, stdout, stderr)
+            }
+            Ok((Err(err), _, _)) => {
+                guard.kill();
                 self.release_session(&session, !self.cfg.keep_children)
                     .await;
                 return self.error(
@@ -327,7 +343,7 @@ impl RealWorker {
                 );
             }
             Err(_) => {
-                kill_group(pid);
+                guard.kill();
                 self.release_session(&session, !self.cfg.keep_children)
                     .await;
                 return self.error(
@@ -342,8 +358,6 @@ impl RealWorker {
         };
         self.release_session(&session, !self.cfg.keep_children)
             .await;
-        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
         let (mut text, cost, tokens) = parse_jsonl(&stdout);
         if text.trim().is_empty() {
             text = if stderr.trim().is_empty() {
@@ -352,7 +366,7 @@ impl RealWorker {
                 stderr.chars().take(4000).collect()
             };
         }
-        let ok = output.status.success() && !text.trim().is_empty();
+        let ok = status.success() && !text.trim().is_empty();
         TaskResult {
             task_id: task.id.clone(),
             role: task.role.clone(),
@@ -523,6 +537,60 @@ fn parse_jsonl(stdout: &str) -> (String, f64, i64) {
         (cost * 10000.0).round() / 10000.0,
         tokens,
     )
+}
+
+/// Upper bound on how much of a child's stdout/stderr we keep in memory.
+const MAX_CHILD_OUTPUT: usize = 8 * 1024 * 1024;
+
+/// Kills the child's whole process group when dropped, so an aborted worker
+/// (Ctrl-C, panic, engine hard timeout) cannot leave `opencode` or the MCP
+/// servers it spawned behind. Disarm it once the child has exited, or a
+/// recycled pid could make the signal land somewhere else.
+struct GroupGuard(Option<u32>);
+
+impl GroupGuard {
+    fn new(pid: Option<u32>) -> Self {
+        Self(pid)
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+
+    fn kill(&self) {
+        kill_group(self.0);
+    }
+}
+
+impl Drop for GroupGuard {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+/// Drain a pipe to EOF while keeping at most `cap` bytes.
+async fn read_capped<R>(pipe: Option<R>, cap: usize) -> String
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let Some(mut pipe) = pipe else {
+        return String::new();
+    };
+    let mut kept: Vec<u8> = Vec::new();
+    let mut chunk = vec![0u8; 64 * 1024];
+    loop {
+        match tokio::io::AsyncReadExt::read(&mut pipe, &mut chunk).await {
+            Ok(0) => break,
+            Ok(n) => {
+                let room = cap.saturating_sub(kept.len());
+                if room > 0 {
+                    kept.extend_from_slice(&chunk[..n.min(room)]);
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&kept).to_string()
 }
 
 fn kill_group(pid: Option<u32>) {
