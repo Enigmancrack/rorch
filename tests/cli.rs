@@ -10,7 +10,10 @@ fn rorch() -> Command {
 fn version_carries_the_binary_name() {
     let out = rorch().arg("--version").output().unwrap();
     assert!(out.status.success());
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "rorch 2.3.1\n");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!("rorch {}\n", env!("CARGO_PKG_VERSION"))
+    );
 }
 
 #[test]
@@ -275,4 +278,69 @@ fn run_help_advertises_the_no_brain_flag() {
     assert!(text.contains("--no-brain"), "{text}");
     assert!(text.contains("--acceptance"), "{text}");
     assert!(text.contains("--executor"), "{text}");
+}
+
+fn scratch_config(dir: &std::path::Path, body: &str) -> std::path::PathBuf {
+    let path = dir.join("config.toml");
+    std::fs::write(&path, body).unwrap();
+    path
+}
+
+#[test]
+fn numeric_flags_reject_zero_before_touching_anything() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("empty.sqlite");
+    for args in [
+        vec!["status", "--limit", "0"],
+        vec!["logs", "--limit", "0"],
+        vec!["prune", "--days", "0"],
+    ] {
+        let out = rorch()
+            .args(&args)
+            .env("RORCH_STORE", &store)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {text}");
+        assert!(
+            text.contains("must be greater than zero"),
+            "{args:?}: {text}"
+        );
+    }
+}
+
+#[test]
+fn doctor_fails_when_the_environment_is_broken() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = scratch_config(
+        dir.path(),
+        "[brain]\nbase_url = \"http://127.0.0.1:1\"\nmodel = \"stub\"\n",
+    );
+    let out = rorch()
+        .arg("doctor")
+        .env("RORCH_CONFIG", &config)
+        .env("RORCH_STORE", dir.path().join("runs.sqlite"))
+        .env("PATH", "")
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(text.contains("doctor found"), "{text}");
+    assert!(text.contains("opencode"), "{text}");
+}
+
+#[test]
+fn strict_refuses_a_config_that_needed_repair() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = scratch_config(dir.path(), "[run]\nmax_parallel = 999\ntask_timeout = 60\n");
+    let out = rorch()
+        .args(["run", "anything", "--strict", "--no-brain"])
+        .env("RORCH_CONFIG", &config)
+        .env("RORCH_STORE", dir.path().join("runs.sqlite"))
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(text.contains("--strict"), "{text}");
+    assert!(text.contains("max_parallel"), "{text}");
 }

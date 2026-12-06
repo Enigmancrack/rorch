@@ -64,8 +64,12 @@ CREATE TABLE IF NOT EXISTS events (
 );
 CREATE INDEX IF NOT EXISTS idx_events_run ON events(run_id, id);
 CREATE INDEX IF NOT EXISTS idx_tasks_run ON tasks(run_id, round, status);
-PRAGMA user_version = 1;
 "#;
+
+/// Schema version rorch expects. Bump together with a migration step in
+/// `open`; older databases are upgraded, newer ones are refused rather than
+/// silently relabelled.
+const SCHEMA_VERSION: i64 = 1;
 
 #[derive(Debug, Clone)]
 pub struct RunMeta {
@@ -139,16 +143,37 @@ fn ensure_column(
     column: &str,
     definition: &str,
 ) -> rusqlite::Result<()> {
-    let exists: bool = conn
-        .prepare(&format!("PRAGMA table_info({table})"))?
-        .query_map([], |row| row.get::<_, String>(1))?
-        .collect::<rusqlite::Result<Vec<String>>>()?
-        .iter()
-        .any(|name| name == column);
+    // Check and ALTER inside one transaction: two rorch processes starting at
+    // the same time must not both decide the column is missing.
+    let tx = conn.unchecked_transaction()?;
+    let exists: bool = {
+        let mut stmt = tx.prepare(&format!("PRAGMA table_info({table})"))?;
+        let names = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<rusqlite::Result<Vec<String>>>()?;
+        names.iter().any(|name| name == column)
+    };
     if !exists {
-        conn.execute_batch(&format!(
+        tx.execute_batch(&format!(
             "ALTER TABLE {table} ADD COLUMN {column} {definition}"
         ))?;
+    }
+    tx.commit()
+}
+
+/// Read, check and (only when the DB is older) move the schema version.
+fn migrate(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version > SCHEMA_VERSION {
+        return Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+            Some(format!(
+                "database schema v{version} is newer than this rorch (v{SCHEMA_VERSION}); upgrade rorch"
+            )),
+        ));
+    }
+    if version == 0 {
+        conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
     }
     Ok(())
 }
@@ -168,6 +193,7 @@ impl Store {
             c.execute_batch(SCHEMA)?;
             ensure_column(c, "runs", "round", "INTEGER NOT NULL DEFAULT 0")?;
             ensure_column(c, "runs", "synthesis", "TEXT NOT NULL DEFAULT ''")?;
+            migrate(c)?;
             Ok::<(), rusqlite::Error>(())
         })
         .await
@@ -779,7 +805,10 @@ impl Store {
     }
 
     pub async fn prune(&self, keep_days: u64) -> Result<usize> {
-        let cutoff = now_ms() - (keep_days as i64) * 86_400_000;
+        // Never let a zero (or absurd) retention wipe the ledger.
+        let keep_days = keep_days.clamp(1, 3_650);
+        let keep_ms = (keep_days as i64).saturating_mul(86_400_000);
+        let cutoff = now_ms().saturating_sub(keep_ms);
         let deleted = self
             .conn
             .call(move |c| {

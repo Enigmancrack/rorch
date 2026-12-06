@@ -107,7 +107,9 @@ impl Bus {
         if !kinds.contains(&kind) {
             anyhow::bail!("kind must be one of {kinds:?}");
         }
-        let id = format!("m{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
+        // 128 bits of uuid, not a 40-bit slice: a collision on the primary key
+        // would abort the whole run instead of just one message.
+        let id = format!("m{}", uuid::Uuid::new_v4().simple());
         let (run, sender, recipient, body, kind, reply_to, id2) = (
             self.run_id.clone(),
             sender.to_string(),

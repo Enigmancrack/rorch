@@ -29,6 +29,19 @@ struct Cli {
     command: Command,
 }
 
+/// clap value parser: whole numbers greater than zero, so `--limit 0` or
+/// `--days 0` fail as a usage error instead of quietly returning nothing or
+/// wiping the ledger.
+fn positive_int(raw: &str) -> std::result::Result<u64, String> {
+    let value: u64 = raw
+        .parse()
+        .map_err(|_| format!("{raw} is not a whole number"))?;
+    if value == 0 {
+        return Err("must be greater than zero".to_string());
+    }
+    Ok(value)
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Plan, fan out to parallel workers, synthesize and verify.
@@ -51,6 +64,9 @@ enum Command {
         /// Skip every brain call: local one-task plan, verification left to the operator.
         #[arg(long = "no-brain")]
         no_brain: bool,
+        /// Refuse to run on a config rorch had to repair, and on an unverified verdict.
+        #[arg(long)]
+        strict: bool,
     },
     /// Audit a path: structure + build/test/lint + risks with file:line.
     Audit {
@@ -69,12 +85,15 @@ enum Command {
         no_stream: bool,
         #[arg(long = "json")]
         json_out: bool,
+        /// Refuse to run on a config rorch had to repair, and on an unverified verdict.
+        #[arg(long)]
+        strict: bool,
     },
     /// Continue an interrupted run from its stored state.
     Resume { thread_id: String },
     /// List stored runs.
     Status {
-        #[arg(short = 'n', long, default_value_t = 20)]
+        #[arg(short = 'n', long, default_value_t = 20, value_parser = positive_int)]
         limit: usize,
     },
     /// Explain the effective configuration in words.
@@ -100,7 +119,7 @@ enum Command {
     /// Print the event log of a run.
     Logs {
         thread_id: String,
-        #[arg(short = 'n', long, default_value_t = 200)]
+        #[arg(short = 'n', long, default_value_t = 200, value_parser = positive_int)]
         limit: usize,
     },
     /// Print the timeline of a run: phases, events, tasks and durations.
@@ -115,7 +134,7 @@ enum Command {
     },
     /// Delete runs older than the retention window.
     Prune {
-        #[arg(long)]
+        #[arg(long, value_parser = positive_int)]
         days: Option<u64>,
     },
     /// Agent message bus (agents talk through the orchestrator).
@@ -211,6 +230,7 @@ pub async fn main() -> Result<()> {
             stream,
             json_out,
             no_brain,
+            strict,
         } => {
             let mut cfg = Config::load();
             if let Some(executor) = executor {
@@ -223,7 +243,7 @@ pub async fn main() -> Result<()> {
                 cfg.via = via.to_ascii_lowercase();
             }
             run_command(
-                goal, acceptance, thread_id, cfg, stream, json_out, false, no_brain,
+                goal, acceptance, thread_id, cfg, stream, json_out, false, no_brain, strict,
             )
             .await
         }
@@ -236,6 +256,7 @@ pub async fn main() -> Result<()> {
             thread_id,
             no_stream,
             json_out,
+            strict,
         } => {
             let mut cfg = Config::load();
             if let Some(brain) = brain {
@@ -263,7 +284,10 @@ pub async fn main() -> Result<()> {
             } else {
                 acceptance
             };
-            run_command(goal, criteria, tid, cfg, !no_stream, json_out, false, false).await
+            run_command(
+                goal, criteria, tid, cfg, !no_stream, json_out, false, false, strict,
+            )
+            .await
         }
         Command::Resume { thread_id } => {
             let cfg = Config::load();
@@ -275,6 +299,7 @@ pub async fn main() -> Result<()> {
                 true,
                 false,
                 true,
+                false,
                 false,
             )
             .await
@@ -324,7 +349,14 @@ async fn run_command(
     json_out: bool,
     resume: bool,
     no_brain: bool,
+    strict: bool,
 ) -> Result<()> {
+    if strict && !cfg.problems.is_empty() {
+        bail!(
+            "--strict: refusing to run, the config needed repair:\n  {}",
+            cfg.problems.join("\n  ")
+        );
+    }
     let thread_id = if thread_id.is_empty() {
         short_id()
     } else {
@@ -363,10 +395,7 @@ async fn run_command(
         banner(&cfg, brain.as_ref(), &thread_id, resume);
     }
     let cancel = engine.cancel_handle();
-    tokio::spawn(async move {
-        let _ = tokio::signal::ctrl_c().await;
-        cancel.cancel();
-    });
+    spawn_cancel_watcher(cancel);
 
     let state = engine.run(&goal, &acceptance, &thread_id, resume).await?;
     if json_out {
@@ -376,14 +405,56 @@ async fn run_command(
     }
     if state.verdict.as_deref() == Some("unverified") {
         warn_unverified(&state);
-        if !state.any_task_completed() {
+        if strict || !state.any_task_completed() {
             bail!(
-                "verification was unavailable and no task completed; see `rorch logs {}`",
+                "verification was unavailable; see `rorch logs {}`",
                 state.run_id
             );
         }
     }
     Ok(())
+}
+
+/// Cancel the run on the first SIGINT/SIGTERM so `finalize` always runs, and
+/// exit immediately on the second one instead of doing nothing.
+fn spawn_cancel_watcher(cancel: tokio_util::sync::CancellationToken) {
+    tokio::spawn(async move {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            let (Ok(mut sigint), Ok(mut sigterm)) = (
+                signal(SignalKind::interrupt()),
+                signal(SignalKind::terminate()),
+            ) else {
+                let _ = tokio::signal::ctrl_c().await;
+                cancel.cancel();
+                return;
+            };
+            let mut seen = 0;
+            loop {
+                tokio::select! {
+                    _ = sigint.recv() => {}
+                    _ = sigterm.recv() => {}
+                }
+                seen += 1;
+                if seen == 1 {
+                    eprintln!(
+                        "[rorch] interrupt received, cancelling the run \
+                         (Ctrl-C again to exit immediately)"
+                    );
+                    cancel.cancel();
+                } else {
+                    eprintln!("[rorch] second interrupt, exiting now");
+                    std::process::exit(130);
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+            cancel.cancel();
+        }
+    });
 }
 
 /// An unverified run is not a pass: say so on stderr and hand the operator the
@@ -718,6 +789,10 @@ fn explain() -> Result<()> {
 
 async fn doctor(deep: bool) -> Result<()> {
     let cfg = Config::load();
+    // Every check adds a line; any `fail` makes the command exit non-zero so
+    // `doctor` can gate scripts and CI instead of only looking healthy.
+    let mut failures: Vec<String> = Vec::new();
+
     println!(
         "config  {} {}",
         cfg.config_file.display(),
@@ -727,11 +802,25 @@ async fn doctor(deep: bool) -> Result<()> {
             "missing (env/defaults in use)"
         }
     );
+    for problem in &cfg.problems {
+        println!("        fail  {problem}");
+        failures.push(problem.clone());
+    }
     println!("brain   {} · {}", cfg.via, cfg.model);
     println!(
         "workers {} (timeout {} s, parallel {})",
         cfg.executor, cfg.task_timeout, cfg.max_parallel
     );
+
+    let bin = &cfg.opencode_bin;
+    match which(bin) {
+        Some(path) => println!("opencode {} ok ({})", bin, path.display()),
+        None => {
+            let message = format!("opencode binary {bin:?} not found on PATH");
+            println!("opencode fail  {message}");
+            failures.push(message);
+        }
+    }
 
     let service = config::service_path();
     let service_ok = service.exists();
@@ -745,13 +834,69 @@ async fn doctor(deep: bool) -> Result<()> {
     match &api {
         Ok(api) => match api.health().await {
             Ok(count) => println!("server  {} reachable · {count} sessions", api.base()),
-            Err(err) => println!("server  unreachable: {err}"),
+            Err(err) => {
+                let message = format!("server {} unreachable: {err}", api.base());
+                println!("server  fail  {message}");
+                failures.push(message);
+            }
         },
-        Err(err) => println!("server  not available: {err}"),
+        Err(err) => {
+            let message = format!("server not available: {err}");
+            println!("server  fail  {message}");
+            failures.push(message);
+        }
     }
 
     let model = brain::resolve_model(&cfg).await;
     println!("model   {} ({})", model.0, model.1);
+
+    let dir = std::path::PathBuf::from(config::data_dir());
+    match writable_dir(&dir) {
+        Ok(()) => println!("state   {} writable", dir.display()),
+        Err(err) => {
+            let message = format!("state dir {} not writable: {err}", dir.display());
+            println!("state   fail  {message}");
+            failures.push(message);
+        }
+    }
+
+    let store = config::store_path();
+    let ledger = if store.exists() {
+        match Store::open(&store).await {
+            Ok(opened) => match opened.list_runs(1).await {
+                Ok(_) => "present · readable".to_string(),
+                Err(err) => {
+                    let message = format!("ledger {} unreadable: {err}", store.display());
+                    failures.push(message.clone());
+                    message
+                }
+            },
+            Err(err) => {
+                let message = format!("ledger {} unopenable: {err}", store.display());
+                failures.push(message.clone());
+                message
+            }
+        }
+    } else {
+        "will be created".to_string()
+    };
+    println!("ledger  {} {ledger}", store.display());
+
+    let fuse = std::path::Path::new("/dev/fuse").exists();
+    let fusermount = which("fusermount3").or_else(|| which("fusermount"));
+    println!(
+        "mcpfs   /dev/fuse {} · fusermount {} · binary {}",
+        if fuse { "ok" } else { "missing" },
+        fusermount
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "missing".into()),
+        if cfg.mcpfs.binary.trim().is_empty() {
+            "auto".to_string()
+        } else {
+            cfg.mcpfs.binary.clone()
+        }
+    );
 
     if deep {
         let http = HttpBrain::new(&cfg).await?;
@@ -762,23 +907,35 @@ async fn doctor(deep: bool) -> Result<()> {
                 http.model()
             ),
             Err(err) => {
-                println!("deep    FAILED: {err}");
-                bail!("deep preflight failed");
+                println!("deep    fail  {err}");
+                failures.push(format!("deep preflight failed: {err}"));
             }
         }
     }
 
-    let store = config::store_path();
-    println!(
-        "ledger  {} {}",
-        store.display(),
-        if store.exists() {
-            "present"
-        } else {
-            "will be created"
-        }
-    );
-    Ok(())
+    if failures.is_empty() {
+        println!("{}", "doctor: ok".green());
+        return Ok(());
+    }
+    bail!(
+        "doctor found {} problem(s):\n  {}",
+        failures.len(),
+        failures.join("\n  ")
+    )
+}
+
+fn which(binary: &str) -> Option<std::path::PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|dir| dir.join(binary))
+        .find(|candidate| candidate.is_file())
+}
+
+fn writable_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let probe = dir.join(".rorch-doctor-write");
+    std::fs::write(&probe, b"ok")?;
+    std::fs::remove_file(probe)
 }
 
 async fn models(probe_all: bool) -> Result<()> {
@@ -873,7 +1030,8 @@ async fn prune(days: Option<u64>) -> Result<()> {
 /// cannot be deleted is skipped, never fatal.
 async fn prune_children(cfg: &Config, days: u64) -> Result<usize> {
     let api = Api::new(cfg)?;
-    let cutoff = now_ms() - (days as i64) * 86_400_000;
+    let keep_ms = (days.clamp(1, 3_650) as i64).saturating_mul(86_400_000);
+    let cutoff = now_ms().saturating_sub(keep_ms);
     let mut deleted = 0;
     for session in api.list_sessions().await? {
         let is_orch = session.title.starts_with("[rorch] ");

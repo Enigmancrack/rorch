@@ -15,7 +15,7 @@ fn config_dir() -> &'static str {
     ".config/rorch"
 }
 
-fn data_dir() -> &'static str {
+pub(crate) fn data_dir() -> &'static str {
     ".local/share/rorch"
 }
 
@@ -126,6 +126,17 @@ pub struct Config {
     pub fallback_models: Vec<String>,
     pub mcpfs: McpfsConfig,
     pub config_file: PathBuf,
+    /// Problems found while loading (parse errors, unknown executor values,
+    /// numbers that had to be clamped). `--strict` turns them into a hard error
+    /// instead of silently running on defaults.
+    pub problems: Vec<String>,
+}
+
+/// Executors the worker can actually dispatch to.
+pub const EXECUTORS: [&str; 4] = ["session", "subagent", "llm", "tools"];
+
+pub fn is_valid_executor(name: &str) -> bool {
+    EXECUTORS.contains(&name)
 }
 
 /// Defaults for `rorch mcpfs`; CLI flags win over the config file.
@@ -182,6 +193,7 @@ impl Default for Config {
             fallback_models: Vec::new(),
             mcpfs: McpfsConfig::default(),
             config_file: config_path(),
+            problems: Vec::new(),
         }
     }
 }
@@ -298,7 +310,12 @@ impl Config {
         if let Ok(text) = fs::read_to_string(&path) {
             match toml::from_str::<RawConfig>(&text) {
                 Ok(raw) => cfg.apply_raw(raw),
-                Err(err) => eprintln!("[rorch] config parse error in {}: {err}", path.display()),
+                Err(err) => {
+                    let problem = format!("{}: {err}", path.display());
+                    eprintln!("[rorch] config parse error in {problem}");
+                    cfg.problems
+                        .push(format!("config parse error in {problem}"));
+                }
             }
         }
         cfg.apply_env();
@@ -509,18 +526,52 @@ impl Config {
     }
 
     fn normalize(&mut self) {
-        self.max_parallel = self.max_parallel.clamp(1, 32);
-        self.max_tasks = self.max_tasks.clamp(1, 32);
-        self.max_rounds = self.max_rounds.max(1);
+        self.max_parallel =
+            self.clamp_report("run.max_parallel", self.max_parallel as u64, 1, 32) as usize;
+        self.max_tasks = self.clamp_report("run.max_tasks", self.max_tasks as u64, 1, 32) as usize;
+        self.max_rounds = self.clamp_report("run.max_rounds", self.max_rounds as u64, 1, 64) as u32;
+        self.max_consults =
+            self.clamp_report("run.max_consults", self.max_consults as u64, 0, 64) as u32;
+        self.worker_timeout =
+            self.clamp_report("run.worker_timeout", self.worker_timeout, 1, 86_400);
+        self.request_timeout =
+            self.clamp_report("llm.request_timeout", self.request_timeout, 1, 3_600);
+        self.brain_timeout = self.clamp_report("run.brain_timeout", self.brain_timeout, 1, 86_400);
+        self.retention_days =
+            self.clamp_report("run.retention_days", self.retention_days, 1, 3_650);
         self.task_timeout = self.task_timeout.max(self.worker_timeout);
+        self.task_timeout = self.clamp_report("run.task_timeout", self.task_timeout, 1, 604_800);
         self.via = self.via.to_ascii_lowercase();
         self.executor = self.executor.to_ascii_lowercase();
+        if !is_valid_executor(&self.executor) {
+            let problem = format!(
+                "run.executor = {:?} is not one of {}; falling back to \"session\"",
+                self.executor,
+                EXECUTORS.join(", ")
+            );
+            eprintln!("[rorch] config: {problem}");
+            self.problems.push(problem);
+            self.executor = "session".into();
+        }
         if self.workdir.is_empty() {
             self.workdir = home().display().to_string();
         }
         if self.allowed_roots.is_empty() {
             self.allowed_roots = vec![self.workdir.clone()];
         }
+    }
+
+    /// Clamp a number into range and record when the configured value had to
+    /// be changed, so `--strict` can refuse to run on a config rorch rewrote.
+    fn clamp_report(&mut self, field: &str, value: u64, low: u64, high: u64) -> u64 {
+        let clamped = value.clamp(low, high);
+        if clamped != value {
+            let problem =
+                format!("{field} = {value} clamped to {clamped} (allowed {low}..={high})");
+            eprintln!("[rorch] config: {problem}");
+            self.problems.push(problem);
+        }
+        clamped
     }
 
     pub fn agent_for(&self, role: &str) -> String {
