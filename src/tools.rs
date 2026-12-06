@@ -157,7 +157,11 @@ pub async fn grep(
         }
         cmd
     };
-    cmd.arg("--").arg(pattern).arg(target);
+    cmd.arg("--")
+        .arg(pattern)
+        .arg(target)
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
     let out = tokio::time::timeout(std::time::Duration::from_secs(60), cmd.output())
         .await
         .map_err(|_| ToolError::Rejected("grep timed out".into()))?
@@ -187,17 +191,146 @@ fn has_rg() -> bool {
     })
 }
 
+/// Split a command on whitespace, honouring single and double quotes. There is no
+/// shell, so nothing is expanded; the quotes only keep one argument together.
+fn tokenize(command: &str) -> Result<Vec<String>, ToolError> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    for ch in command.chars() {
+        match quote {
+            Some(open) if ch == open => quote = None,
+            Some(_) => current.push(ch),
+            None if ch == '\'' || ch == '"' => quote = Some(ch),
+            None if ch.is_whitespace() => {
+                if !current.is_empty() {
+                    out.push(std::mem::take(&mut current));
+                }
+            }
+            None => current.push(ch),
+        }
+    }
+    if quote.is_some() {
+        return Err(ToolError::Rejected("unterminated quote in command".into()));
+    }
+    if !current.is_empty() {
+        out.push(current);
+    }
+    Ok(out)
+}
+
+/// Flags that turn an allowlisted reader into a writer or an arbitrary executor.
+/// Matched as prefixes so `sort -o/tmp/x` and `--output=/tmp/x` are both caught.
+fn denied_flag(binary: &str, arg: &str) -> bool {
+    let denied: &[&str] = match binary {
+        "find" => &[
+            "-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprintf", "-fls",
+        ],
+        "sed" => &["-i", "--in-place", "-f", "--file"],
+        "git" => &[
+            "--output",
+            "-c",
+            "-C",
+            "--exec",
+            "--upload-pack",
+            "--open-files-in-pager",
+            "--git-dir",
+            "--work-tree",
+        ],
+        "sort" => &["-o", "--output"],
+        "tree" => &["-o"],
+        "rg" => &["--pre", "--pre-glob", "--hostname-bin"],
+        _ => &[],
+    };
+    denied.iter().any(|flag| {
+        arg == *flag
+            || (arg.starts_with(flag)
+                && (flag.starts_with("--")
+                    || !arg
+                        .as_bytes()
+                        .get(flag.len())
+                        .is_some_and(u8::is_ascii_digit)))
+    })
+}
+
+/// A `w`, `W` or `e` sed command writes a file or shells out; the substitution
+/// flags of the same letters (`s/w/x/`) are harmless and must keep working.
+fn sed_writes(script: &str) -> bool {
+    let mut chars = script.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => {
+                chars.next();
+            }
+            'w' | 'W' => {
+                let rest: String = chars.clone().collect();
+                if rest.starts_with(char::is_whitespace) || rest.is_empty() {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Every argument that resolves to an existing path must stay inside the allowed
+/// roots; patterns, expressions and numbers are not paths and pass untouched.
+fn check_args(parts: &[String], binary: &str, allowed: &[String]) -> Result<(), ToolError> {
+    for (index, arg) in parts.iter().enumerate().skip(1) {
+        if arg.starts_with('-') {
+            continue;
+        }
+        if binary == "git" && index == 1 {
+            continue;
+        }
+        if binary == "sed" {
+            // Scripts can arrive at index 1 or behind `-e` / `-f`, so every
+            // non-flag argument is inspected for a writing command.
+            if sed_writes(arg) {
+                return Err(ToolError::Rejected(
+                    "sed scripts that write files are not allowed".into(),
+                ));
+            }
+            if index == 1 || !PathBuf::from(shellexpand(arg)).exists() {
+                continue;
+            }
+        }
+        let candidate = PathBuf::from(shellexpand(arg));
+        let Ok(resolved) = candidate.canonicalize() else {
+            continue;
+        };
+        let within = roots(allowed)
+            .iter()
+            .any(|root| resolved == *root || resolved.starts_with(root));
+        if !within {
+            return Err(ToolError::Rejected(format!(
+                "path outside allowed roots: {}",
+                resolved.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub async fn shell(command: &str, allowed: &[String]) -> Result<String, ToolError> {
-    let parts: Vec<&str> = command.split_whitespace().collect();
-    let Some(binary) = parts.first() else {
+    if command.contains('\n') || command.contains('\0') {
+        return Err(ToolError::Rejected(
+            "multi-line commands are not allowed".into(),
+        ));
+    }
+    let parts = tokenize(command)?;
+    let Some(first) = parts.first() else {
         return Err(ToolError::Rejected("empty command".into()));
     };
-    let binary = Path::new(binary)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("");
+    if first.contains('/') {
+        return Err(ToolError::Rejected(
+            "command must be a bare name from the allowlist".into(),
+        ));
+    }
+    let binary = first.as_str();
     if binary == "git" {
-        let sub = parts.get(1).copied().unwrap_or("");
+        let sub = parts.get(1).map(String::as_str).unwrap_or("");
         if !GIT_ALLOWLIST.contains(&sub) {
             return Err(ToolError::Rejected(format!(
                 "git subcommand not allowed: {sub}"
@@ -208,20 +341,42 @@ pub async fn shell(command: &str, allowed: &[String]) -> Result<String, ToolErro
             "command not allowed: {binary}"
         )));
     }
-    if parts
-        .iter()
-        .any(|t| t.starts_with('>') || matches!(*t, "|" | "&&" | ";" | "||" | "&" | "`" | "$("))
-    {
+    if parts.iter().any(|t| {
+        t.starts_with('>') || matches!(t.as_str(), "|" | "&&" | ";" | "||" | "&" | "`" | "$(")
+    }) {
         return Err(ToolError::Rejected(
             "pipes and redirection are not allowed".into(),
         ));
     }
+    if let Some(flag) = parts
+        .iter()
+        .skip(1)
+        .find(|arg| arg.starts_with('-') && denied_flag(binary, arg))
+    {
+        return Err(ToolError::Rejected(format!(
+            "flag not allowed for {binary}: {flag}"
+        )));
+    }
+    if binary == "awk"
+        && parts
+            .iter()
+            .skip(1)
+            .any(|arg| arg.contains('>') || arg.contains('|'))
+    {
+        return Err(ToolError::Rejected(
+            "awk output redirection is not allowed".into(),
+        ));
+    }
+    check_args(&parts, binary, allowed)?;
     let cwd = roots(allowed)
         .into_iter()
         .next()
         .unwrap_or_else(|| PathBuf::from("."));
     let mut cmd = Command::new(binary);
-    cmd.args(&parts[1..]).current_dir(&cwd);
+    cmd.args(&parts[1..])
+        .current_dir(&cwd)
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
     let out = tokio::time::timeout(std::time::Duration::from_secs(120), cmd.output())
         .await
         .map_err(|_| ToolError::Rejected("shell timed out".into()))?
@@ -293,7 +448,7 @@ pub fn tool_specs() -> Value {
         {"type":"function","function":{"name":"read_file","description":"Read a line range of a text file.","parameters":{"type":"object","properties":{"path":{"type":"string"},"start":{"type":"integer"},"lines":{"type":"integer"}},"required":["path"]}}},
         {"type":"function","function":{"name":"list_dir","description":"List a directory, names only.","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}},
         {"type":"function","function":{"name":"grep","description":"ripgrep with line numbers over a path.","parameters":{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"include":{"type":"string"}},"required":["pattern"]}}},
-        {"type":"function","function":{"name":"shell","description":"Read-only shell. Allowlist: rg, ls, cat, head, tail, wc, find, git status/log/diff/show.","parameters":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}}}
+        {"type":"function","function":{"name":"shell","description":"Read-only shell inside the allowed roots. Allowlist: rg, grep, ls, cat, head, tail, wc, find, file, stat, jq, sort, uniq, cut, awk, sed, diff, git status/log/diff/show/blame. Writing flags (-delete, -exec, sed -i, sort -o, git --output) and paths outside the allowed roots are rejected.","parameters":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}}}
     ])
 }
 
