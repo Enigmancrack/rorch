@@ -4,6 +4,17 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+- The release `manifest`/`verify` jobs address the release through the API with
+  `$GITHUB_REPOSITORY` instead of `gh release ...` in a workspace that was never checked out.
+  `v2.4.4` published all three archives but the manifest job died with
+  `fatal: not a git repository (or any of the parent directories): .git`, so `SHA256SUMS` was
+  attached by hand and the verification job was skipped. The step bodies now run unchanged
+  against the published release; both the upload branch and the `SHA256SUMS already published`
+  branch are exercised.
+
 ## [2.4.4] — 2026-12-07
 
 Release-pipeline fix only; the binary is the same program as 2.4.3.
