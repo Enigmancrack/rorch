@@ -4,6 +4,23 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [2.4.3] — 2026-12-07
+
+Release-pipeline fix. No runtime code changed, so the `2.4.3` and `2.4.2` binaries are the same
+program. `v2.4.2` published only the two x86_64 archives because its `aarch64` job failed while
+installing the emulator, which also skipped the combined `SHA256SUMS`.
+
+### Fixed
+- The release workflow installs the package newer Ubuntu runners actually ship:
+  `qemu-user-static` is a virtual package there, provided by `qemu-user-binfmt` /
+  `qemu-user-binfmt-hwe`, so `apt-get` exited `100` and the `aarch64-unknown-linux-gnu` archive
+  was never attached to the release. The job now installs `qemu-user-binfmt` when apt knows it
+  and falls back to `qemu-user-static`, and runs the aarch64 binary through
+  `qemu-aarch64-static` when that launcher exists.
+- The aarch64 archive is stripped with `aarch64-linux-gnu-strip`. The host `strip` printed
+  `Unable to recognise the architecture of the input file` and the surrounding `|| true` hid it,
+  so the archive had shipped unstripped.
+
 ## [2.4.2] — 2026-12-07
 
 Linux release line. macOS support is **not** claimed in this version: the adapters compile and
