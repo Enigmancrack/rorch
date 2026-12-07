@@ -4,7 +4,12 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [2.5.0] — 2026-12-07
+
+rorch now behaves like a native delegator: runs started from a plain shell create their own run
+session, workers show up as labelled sub-agents, the brain can run as a planner sub-agent on the
+session's own model, and `rorch doctor` names the platform wing it is running on. Linux release
+line; macOS stays unverified for the reasons in `docs/handoff.md`.
 
 ### Added
 - `[subagent] link_parent` (default `true`): after `rorch run` creates a worker session it posts
