@@ -57,5 +57,9 @@ fn store_and_bus_live_under_the_same_data_dir() {
     assert_eq!(store.parent(), bus.parent());
     // Default paths never point at the current directory.
     assert!(store.is_absolute());
-    assert_eq!(cfg.title_template, "[rorch] {run} · {role} · {short}");
+    assert!(
+        cfg.title_template.starts_with("rorch:"),
+        "default child session titles must be labelled rorch, got {:?}",
+        cfg.title_template
+    );
 }

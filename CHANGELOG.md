@@ -6,6 +6,13 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- Child sessions are titled `rorch: <role> · <brief> · <run tail>` by default, so rorch work is
+  recognisable as rorch in the OpenCode session list instead of looking like another shell.
+- A self-activating platform wing: `rorch doctor` prints `wing <os> ready|partial · …` with the
+  capabilities the running OS must provide (`/dev/fuse` + `fusermount` on Linux, macFUSE +
+  `umount` on macOS). Nothing is opted into, and `partial` names the missing piece.
+
 ### Fixed
 - Invalid planning output is validated before dispatch. Cyclic graphs, unknown dependencies,
   duplicate IDs, unsupported roles, and empty or oversized plans receive one repair attempt,
