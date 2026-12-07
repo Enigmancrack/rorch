@@ -7,6 +7,15 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Fixed
+- Invalid planning output is validated before dispatch. Cyclic graphs, unknown dependencies,
+  duplicate IDs, unsupported roles, and empty or oversized plans receive one repair attempt,
+  then degrade to a logged local `coder` task with the goal and acceptance criteria.
+- Dispatch now fails clearly if no task is ready while unfinished tasks remain, rather than
+  synthesizing an incomplete run.
+- Child session IDs are checkpointed before prompts are sent. Resume retries unfinished failed
+  runs and refuses to re-dispatch a live task when its session cannot be inspected/interrupted.
+- Corrupt acceptance criteria or dependency JSON in the ledger is reported as a load error
+  instead of silently becoming an empty list.
 - The release `manifest`/`verify` jobs address the release through the API with
   `$GITHUB_REPOSITORY` instead of `gh release ...` in a workspace that was never checked out.
   `v2.4.4` published all three archives but the manifest job died with

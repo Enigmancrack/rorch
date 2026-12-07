@@ -460,11 +460,9 @@ impl Store {
         else {
             return Ok(None);
         };
-        let mut state = RunState::new(
-            run,
-            goal,
-            serde_json::from_str(&acceptance).unwrap_or_default(),
-        );
+        let acceptance = serde_json::from_str(&acceptance)
+            .with_context(|| format!("decode acceptance criteria for run {run}"))?;
+        let mut state = RunState::new(run, goal, acceptance);
         state.verdict = verdict;
         state.rounds = rounds;
         state.round = round;
@@ -481,6 +479,7 @@ impl Store {
 
     pub async fn load_tasks(&self, run: &str, round: u32) -> Result<Vec<Task>> {
         let run = run.to_string();
+        let run_context = run.clone();
         let rows = self
             .conn
             .call(move |c| {
@@ -505,19 +504,21 @@ impl Store {
                 Ok::<_, rusqlite::Error>(rows)
             })
             .await?;
-        Ok(rows
-            .into_iter()
-            .map(
-                |(id, role, brief, depends, kind, reply_to, _status, _session)| Task {
-                    id,
-                    role,
-                    brief,
-                    depends_on: serde_json::from_str(&depends).unwrap_or_default(),
-                    kind,
-                    reply_to,
-                },
-            )
-            .collect())
+        let mut tasks = Vec::with_capacity(rows.len());
+        for (id, role, brief, depends, kind, reply_to, _status, _session) in rows {
+            let depends_on = serde_json::from_str(&depends).with_context(|| {
+                format!("decode dependencies for task {id} in run {run_context} round {round}")
+            })?;
+            tasks.push(Task {
+                id,
+                role,
+                brief,
+                depends_on,
+                kind,
+                reply_to,
+            });
+        }
+        Ok(tasks)
     }
 
     pub async fn task_rows(

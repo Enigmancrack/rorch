@@ -61,7 +61,7 @@ impl StubBrain {
 #[async_trait]
 impl Brain for StubBrain {
     async fn ask(&self, prompt: &str) -> Result<String> {
-        if prompt.contains("planning node") || prompt.contains("Resend ONLY") {
+        if prompt.contains("planning node") || prompt.contains("resend ONLY") {
             self.plan_calls.fetch_add(1, Ordering::SeqCst);
             return Ok(self.plan.to_string());
         }
