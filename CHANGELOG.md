@@ -22,6 +22,11 @@ All notable changes to this project are documented here. The format follows
   sessions as top-level sessions instead of children of the caller, so they appear in the session
   list as agents rather than nested under the shell command that started rorch. The API call now
   omits `parentID` instead of sending an empty string.
+- `[subagent] top_level` now defaults to `true`, so a stock install shows worker sessions as
+  agents in the session list instead of nested shell work.
+- `install.sh` registers the `rorch` agent from `contrib/opencode/agent-rorch.json` in the local
+  `opencode.json` (idempotent, keeps a `.bak-rorch` backup), so the label works on a fresh
+  machine without manual configuration.
 
 ### Fixed
 - Invalid planning output is validated before dispatch. Cyclic graphs, unknown dependencies,

@@ -189,7 +189,9 @@ impl Default for Config {
             auto_approve: true,
             role_agents: default_role_agents(),
             override_agent: String::new(),
-            top_level: false,
+            // Top-level by default: child sessions nested under the caller read as shell work
+            // in the OpenCode session list, and an agent-labelled top-level session does not.
+            top_level: true,
             title_template: "rorch: {role} · {short} · {run}".into(),
             api_url: String::new(),
             api_password: String::new(),
