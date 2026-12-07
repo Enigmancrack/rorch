@@ -117,6 +117,10 @@ pub struct Config {
     pub subagent_model: String,
     pub auto_approve: bool,
     pub role_agents: HashMap<String, String>,
+    /// When non-empty every worker role uses this agent, so all sessions carry one label.
+    pub override_agent: String,
+    /// Create worker sessions as top-level sessions instead of children of the current chat.
+    pub top_level: bool,
     pub title_template: String,
     pub api_url: String,
     pub api_password: String,
@@ -184,6 +188,8 @@ impl Default for Config {
             subagent_model: String::new(),
             auto_approve: true,
             role_agents: default_role_agents(),
+            override_agent: String::new(),
+            top_level: false,
             title_template: "rorch: {role} · {short} · {run}".into(),
             api_url: String::new(),
             api_password: String::new(),
@@ -260,6 +266,8 @@ struct SubagentSection {
     subagent_model: Option<String>,
     auto_approve: Option<bool>,
     title_template: Option<String>,
+    agent: Option<String>,
+    top_level: Option<bool>,
     #[serde(default)]
     role_agents: HashMap<String, String>,
 }
@@ -409,6 +417,12 @@ impl Config {
         }
         for (role, agent) in sub.role_agents {
             self.role_agents.insert(role, agent);
+        }
+        if let Some(v) = sub.agent {
+            self.override_agent = v;
+        }
+        if let Some(v) = sub.top_level {
+            self.top_level = v;
         }
 
         if let Some(v) = raw.api.url {
@@ -575,6 +589,9 @@ impl Config {
     }
 
     pub fn agent_for(&self, role: &str) -> String {
+        if !self.override_agent.trim().is_empty() {
+            return self.override_agent.trim().to_string();
+        }
         self.role_agents
             .get(role)
             .cloned()
@@ -612,6 +629,9 @@ impl Config {
     }
 
     pub fn parent_session(&self) -> String {
+        if self.top_level {
+            return String::new();
+        }
         env_var("PARENT_SESSION")
             .or_else(|| {
                 env::var("OPENCODE_SESSION_ID")
@@ -625,6 +645,25 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subagent_agent_override_labells_every_role_and_can_go_top_level() {
+        let raw: RawConfig =
+            toml::from_str("[subagent]\nagent = \"rorch\"\ntop_level = true\n").unwrap();
+        let mut cfg = Config::default();
+        cfg.apply_raw(raw);
+        for role in [
+            "planner",
+            "researcher",
+            "coder",
+            "reviewer",
+            "tester",
+            "writer",
+        ] {
+            assert_eq!(cfg.agent_for(role), "rorch");
+        }
+        assert!(cfg.parent_session().is_empty());
+    }
 
     #[test]
     fn mcpfs_section_overrides_defaults() {

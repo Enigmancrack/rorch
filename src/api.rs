@@ -256,10 +256,12 @@ impl Api {
         model: Option<&ModelRef>,
     ) -> Result<String> {
         let mut body = json!({
-            "parentID": parent,
             "title": title,
             "agent": agent,
         });
+        if !parent.is_empty() {
+            body["parentID"] = json!(parent);
+        }
         if let Some(model) = model {
             body["model"] = model.to_json();
         }

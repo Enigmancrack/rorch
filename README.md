@@ -223,6 +223,14 @@ built-in default for `coder` is `explore`, which cannot write files; for a write
 that still carries a `rorch` label, register the agent from `contrib/opencode/agent-rorch.json`
 in `opencode.json` and set `coder = "rorch"`.
 
+Two options make every session show up as one labelled agent instead of nested work:
+
+- `[subagent] agent = "rorch"` overrides the per-role mapping, so planner, researcher, coder,
+  reviewer, tester and writer all run as the same agent.
+- `[subagent] top_level = true` creates them as top-level sessions instead of children of the
+  current chat, which is what puts them in the main session list as agents. Set it back to
+  `false` when you want them grouped under the run that started them.
+
 ## Brain
 
 `[llm] via = "http"` (default) calls an OpenAI-compatible endpoint directly, with a
