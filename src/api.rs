@@ -141,7 +141,7 @@ impl Api {
 
     pub fn still_alive(&self) -> bool {
         match self.pid {
-            Some(pid) => std::path::Path::new(&format!("/proc/{pid}")).exists(),
+            Some(pid) => crate::platform::process_alive(pid),
             None => true,
         }
     }
@@ -154,6 +154,7 @@ impl Api {
         timeout: Duration,
     ) -> Result<Value> {
         let url = format!("{}{}", self.base, path);
+        let deadline = crate::deadline::tokio_at(timeout);
         // Only idempotent requests are retried. A retried POST can create a second
         // session or a second prompt — two children writing the same files — so the
         // only safe retry for a POST is an explicit 429 that the server never applied.
@@ -161,11 +162,15 @@ impl Api {
         let retries = if idempotent { 3 } else { 2 };
         let mut last_error = None;
         for attempt in 0..retries {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
             let mut builder = self
                 .client
                 .request(method.clone(), &url)
                 .basic_auth("opencode", Some(&self.password))
-                .timeout(timeout);
+                .timeout(remaining);
             if let Some(body) = body {
                 builder = builder.json(body);
             }
@@ -207,7 +212,18 @@ impl Api {
                     }
                 }
             }
-            tokio::time::sleep(Duration::from_millis(300 * (1 << attempt))).await;
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(300 * (1 << attempt)).min(remaining)).await;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            let detail = last_error.map(|err| format!(": {err}")).unwrap_or_default();
+            bail!(
+                "{method} {path} timed out after {} ms{detail}",
+                timeout.as_millis()
+            );
         }
         Err(last_error.unwrap_or_else(|| anyhow!("{method} {path} failed")))
     }
@@ -379,7 +395,14 @@ impl Api {
         let deadline = crate::deadline::tokio_at(timeout);
         let mut delay_ms = 700u64;
         loop {
-            let info = self.info(session).await?;
+            let info = tokio::time::timeout_at(deadline, self.info(session))
+                .await
+                .map_err(|_| {
+                    anyhow!(
+                        "session {session} did not finish within {}s",
+                        timeout.as_secs()
+                    )
+                })??;
             let finished = info.outcome.is_some()
                 || info
                     .time
@@ -395,7 +418,8 @@ impl Api {
                     timeout.as_secs()
                 );
             }
-            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            tokio::time::sleep(Duration::from_millis(delay_ms).min(remaining)).await;
             delay_ms = (delay_ms + 500).min(3000);
         }
     }
@@ -446,4 +470,62 @@ fn unwrap_data(value: Value) -> Value {
 
 pub fn service_file_path() -> PathBuf {
     service_path()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn service_pid_liveness_works_without_procfs() {
+        let api = Api {
+            client: reqwest::Client::new(),
+            base: String::new(),
+            password: String::new(),
+            pid: Some(i64::from(std::process::id())),
+        };
+        assert!(api.still_alive());
+    }
+
+    #[test]
+    fn invalid_service_pid_is_not_alive() {
+        let api = Api {
+            client: reqwest::Client::new(),
+            base: String::new(),
+            password: String::new(),
+            pid: Some(i64::MAX),
+        };
+        assert!(!api.still_alive());
+    }
+
+    #[tokio::test]
+    async fn request_retry_budget_is_one_overall_deadline() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/slow"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_delay(Duration::from_millis(250))
+                    .set_body_json(json!({"ok": true})),
+            )
+            .mount(&server)
+            .await;
+        let api = Api::new(&Config {
+            api_url: server.uri(),
+            ..Config::default()
+        })
+        .unwrap();
+        let started = tokio::time::Instant::now();
+        let error = api
+            .request(
+                reqwest::Method::GET,
+                "/slow",
+                None,
+                Duration::from_millis(100),
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("timed out"));
+        assert!(started.elapsed() < Duration::from_millis(400));
+    }
 }

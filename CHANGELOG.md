@@ -16,6 +16,82 @@ All notable changes to this project are documented here. The format follows
   runs and refuses to re-dispatch a live task when its session cannot be inspected/interrupted.
 - Corrupt acceptance criteria or dependency JSON in the ledger is reported as a load error
   instead of silently becoming an empty list.
+- The release `manifest`/`verify` jobs address the release through the API with
+  `$GITHUB_REPOSITORY` instead of `gh release ...` in a workspace that was never checked out.
+  `v2.4.4` published all three archives but the manifest job died with
+  `fatal: not a git repository (or any of the parent directories): .git`, so `SHA256SUMS` was
+  attached by hand and the verification job was skipped. The step bodies now run unchanged
+  against the published release; both the upload branch and the `SHA256SUMS already published`
+  branch are exercised.
+
+## [2.4.4] — 2026-12-07
+
+Release-pipeline fix only; the binary is the same program as 2.4.3.
+
+### Fixed
+- The aarch64 archive is verified without an emulator. The previous step installed
+  `qemu-user-static`, a virtual package on the release runner, and the binfmt fallback needed a
+  foreign glibc loader the image does not ship (`Could not open '/lib/ld-linux-aarch64.so.1'`).
+  `v2.4.3` therefore published only the two x86_64 archives again. The aarch64 binary is now
+  checked statically (`readelf` reports AArch64, the tag version is embedded in the binary) and
+  the executable `--version` proof comes from both x86_64 targets, which run natively.
+
+## [2.4.3] — 2026-12-07
+
+Release-pipeline fix. No runtime code changed, so the `2.4.3` and `2.4.2` binaries are the same
+program. `v2.4.2` published only the two x86_64 archives because its `aarch64` job failed while
+installing the emulator, which also skipped the combined `SHA256SUMS`.
+
+### Fixed
+- The release workflow installs the package newer Ubuntu runners actually ship:
+  `qemu-user-static` is a virtual package there, provided by `qemu-user-binfmt` /
+  `qemu-user-binfmt-hwe`, so `apt-get` exited `100` and the `aarch64-unknown-linux-gnu` archive
+  was never attached to the release. The job now installs `qemu-user-binfmt` when apt knows it
+  and falls back to `qemu-user-static`, and runs the aarch64 binary through
+  `qemu-aarch64-static` when that launcher exists.
+- The aarch64 archive is stripped with `aarch64-linux-gnu-strip`. The host `strip` printed
+  `Unable to recognise the architecture of the input file` and the surrounding `|| true` hid it,
+  so the archive had shipped unstripped.
+
+## [2.4.2] — 2026-12-07
+
+Linux release line. macOS support is **not** claimed in this version: the adapters compile and
+are covered by native CI, but the external `mcpfs` backend cannot be built against macFUSE yet,
+so no macOS archive is published and no macOS claim is made. See *Known limitations*.
+
+### Added
+- Native macOS CI on `macos-13` (Intel) and `macos-14` (Apple Silicon): format, clippy, the full
+  test suite, a `--release` build and a `--version` check of the built binary on both
+  architectures. The jobs are gated behind the `ENABLE_MACOS_CI` repository variable, because
+  this account cannot use GitHub-hosted macOS runners (`The configuration
+  'macos-14-arm64-us-default' is not supported`); the job definition is unchanged for the day a
+  macOS runner is available.
+- A non-gating macOS job that records whether the external `mcpfs` backend builds against
+  macFUSE, so the blocker stays visible in CI instead of being assumed away.
+- Platform-aware process liveness, mount-table inspection and unmounting in `src/platform.rs`,
+  so `/proc` is no longer required; `rorch doctor` reports macFUSE and `umount` on macOS.
+- The release workflow publishes a combined `SHA256SUMS` next to the per-target checksums,
+  verifies each checksum it writes, executes the aarch64 binary under qemu to check its
+  `--version`, then re-downloads every published asset and verifies it.
+
+### Fixed
+- The macOS process-inspection branch did not compile (`&mut Command` passed where `Command`
+  was expected), so a native macOS build would have failed. Verified by typechecking
+  `src/platform.rs` against `aarch64-apple-darwin` and `x86_64-apple-darwin`.
+- `mcpfs mount`/`umount` printed a Linux-only `fusermount3` hint on macOS; the hint now follows
+  the platform.
+- API retry attempts and session polling now share one overall deadline instead of extending
+  the configured timeout with retries or a slow status request.
+- Resume records session-export failures as failed task results instead of silently replacing
+  the missing output with an empty result.
+- Final run-state and event persistence errors are logged rather than silently discarded.
+
+### Known limitations
+- macOS is untested for the `mcpfs` mount path and unsupported as a release target.
+  `mcpfs-fusefs` depends on `fuser 0.16` without the `libfuse` feature, and that build script
+  calls `unimplemented!("Building without libfuse is only supported on Linux")` on any
+  non-Linux target. Enabling `libfuse` requires macFUSE 4 headers and a `pkg-config` probe
+  upstream, not a change in rorch.
 
 ## [2.4.1] — 2026-12-06
 

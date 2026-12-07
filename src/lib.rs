@@ -10,5 +10,6 @@ pub mod engine;
 pub mod executors;
 pub mod mcpfs;
 pub mod model;
+pub(crate) mod platform;
 pub mod store;
 pub mod tools;

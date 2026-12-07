@@ -3,6 +3,7 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -17,6 +18,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # macOS targets (x86_64-apple-darwin, aarch64-apple-darwin) are
+        # deliberately absent: the external mcpfs backend cannot be built
+        # against macFUSE yet, so a macOS binary would ship unsupported.
         include:
           - target: x86_64-unknown-linux-gnu
             apt: ""
@@ -49,20 +53,161 @@ jobs:
         run: cargo build --release --locked --target ${{ matrix.target }}
       - name: Package
         run: |
+          set -euo pipefail
           NAME=rorch-${{ matrix.target }}
-          strip target/${{ matrix.target }}/release/rorch || true
+          # strip must match the target architecture: the host strip refuses a
+          # foreign object file, the cross strip handles it.
+          if [ "${{ matrix.target }}" = "aarch64-unknown-linux-gnu" ]; then
+            STRIP=aarch64-linux-gnu-strip
+          else
+            STRIP=strip
+          fi
+          "$STRIP" target/${{ matrix.target }}/release/rorch
           tar -czf "$NAME.tar.gz" -C target/${{ matrix.target }}/release rorch
           sha256sum "$NAME.tar.gz" > "$NAME.tar.gz.sha256"
+          sha256sum -c "$NAME.tar.gz.sha256"
+          tar -tzf "$NAME.tar.gz" | grep -qx rorch
       - name: Verify the binary runs and reports this version
-        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        if: matrix.target != 'aarch64-unknown-linux-gnu'
         run: |
-          got=$(./target/${{ matrix.target }}/release/rorch --version)
+          set -euo pipefail
+          got=$(target/${{ matrix.target }}/release/rorch --version)
           want="rorch ${GITHUB_REF_NAME#v}"
           echo "built: $got"
           test "$got" = "$want"
+      # The aarch64 binary cannot be executed on the x86_64 runner: qemu-user-static
+      # is a virtual package on this image, and the binfmt route needs a foreign
+      # glibc loader the image does not ship (that is what failed v2.4.2 and v2.4.3).
+      # Architecture and version are checked statically here; the executable proof
+      # comes from the two x86_64 targets, which run natively.
+      - name: Verify the aarch64 binary type and embedded version
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        run: |
+          set -euo pipefail
+          BIN=target/${{ matrix.target }}/release/rorch
+          aarch64-linux-gnu-readelf -h "$BIN" | grep -q 'Machine:.*AArch64'
+          want="${GITHUB_REF_NAME#v}"
+          grep -aqF "$want" "$BIN"
+          echo "aarch64 ELF with version $want embedded, $(stat -c%s "$BIN") bytes"
       - uses: softprops/action-gh-release@v2
         with:
           files: |
             rorch-${{ matrix.target }}.tar.gz
             rorch-${{ matrix.target }}.tar.gz.sha256
           generate_release_notes: false
+
+  # One manifest across every architecture, published next to the per-target
+  # checksums, so a user can verify the whole release with one command.
+  # Neither this job nor `verify` checks out the repository, so the release is
+  # addressed through the API with $GITHUB_REPOSITORY: v2.4.4 failed here with
+  # `fatal: not a git repository`, because `gh` resolves the repository from the
+  # working directory and there is none.
+  manifest:
+    name: checksum manifest
+    needs: build
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Build the manifest from the published digests
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/tags/$GITHUB_REF_NAME" \
+            -o dist/release.json
+          python3 - <<'PY' > dist/SHA256SUMS
+          import json, sys
+
+          release = json.load(open("dist/release.json"))
+          rows = []
+          for asset in release["assets"]:
+              name = asset["name"]
+              if not name.endswith(".tar.gz"):
+                  continue
+              digest = (asset.get("digest") or "").removeprefix("sha256:")
+              if len(digest) != 64:
+                  sys.exit(f"asset {name} carries no sha256 digest")
+              rows.append(f"{digest}  {name}")
+          for row in sorted(rows, key=lambda row: row.split()[-1]):
+              print(row)
+          PY
+          cat dist/SHA256SUMS
+          # Fail here rather than publish a manifest that does not cover every
+          # Linux artefact the build job produced.
+          for target in x86_64-unknown-linux-gnu x86_64-unknown-linux-musl aarch64-unknown-linux-gnu; do
+            grep -q "rorch-$target.tar.gz" dist/SHA256SUMS
+          done
+      - name: Publish the manifest
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, sys
+
+          release = json.load(open("dist/release.json"))
+          if any(asset["name"] == "SHA256SUMS" for asset in release["assets"]):
+              print("SHA256SUMS already published")
+              sys.exit(0)
+          open("dist/release_id", "w").write(str(release["id"]))
+          PY
+          if [ -f dist/release_id ]; then
+            curl -fsSL -X POST \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Content-Type: application/octet-stream" \
+              --data-binary @dist/SHA256SUMS \
+              "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$(cat dist/release_id)/assets?name=SHA256SUMS" \
+              -o dist/upload.json
+            python3 -c 'import json; d = json.load(open("dist/upload.json")); print("published", d["name"], d["size"], "bytes")'
+          fi
+
+  # Re-downloads exactly what a user would get and checks it end to end.
+  verify:
+    name: verify published artefacts
+    needs: manifest
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Download every asset
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/tags/$GITHUB_REF_NAME" \
+            -o dist/release.json
+          python3 - <<'PY'
+          import json, os, urllib.request
+
+          release = json.load(open("dist/release.json"))
+          token = os.environ["GH_TOKEN"]
+          for asset in release["assets"]:
+              request = urllib.request.Request(
+                  asset["url"],
+                  headers={"Authorization": "Bearer " + token,
+                           "Accept": "application/octet-stream"},
+              )
+              with urllib.request.urlopen(request) as response, open("dist/" + asset["name"], "wb") as handle:
+                  handle.write(response.read())
+              print("downloaded", asset["name"])
+          PY
+          ls -l dist
+      - name: Every per-target checksum matches
+        run: cd dist && sha256sum -c ./*.tar.gz.sha256
+      - name: The combined manifest matches
+        run: cd dist && sha256sum -c SHA256SUMS
+      - name: Every archive holds the binary
+        run: |
+          set -euo pipefail
+          for archive in dist/rorch-*.tar.gz; do
+            tar -tzf "$archive" | grep -qx rorch
+            echo "ok  $archive"
+          done
+      - name: The shipped binary reports the tag version
+        run: |
+          set -euo pipefail
+          want="rorch ${GITHUB_REF_NAME#v}"
+          rm -rf out && mkdir out
+          tar -xzf dist/rorch-x86_64-unknown-linux-gnu.tar.gz -C out
+          got=$(./out/rorch --version)
+          echo "binary: $got"
+          test "$got" = "$want"
