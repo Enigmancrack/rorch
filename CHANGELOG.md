@@ -4,6 +4,18 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [2.4.4] — 2026-12-07
+
+Release-pipeline fix only; the binary is the same program as 2.4.3.
+
+### Fixed
+- The aarch64 archive is verified without an emulator. The previous step installed
+  `qemu-user-static`, a virtual package on the release runner, and the binfmt fallback needed a
+  foreign glibc loader the image does not ship (`Could not open '/lib/ld-linux-aarch64.so.1'`).
+  `v2.4.3` therefore published only the two x86_64 archives again. The aarch64 binary is now
+  checked statically (`readelf` reports AArch64, the tag version is embedded in the binary) and
+  the executable `--version` proof comes from both x86_64 targets, which run natively.
+
 ## [2.4.3] — 2026-12-07
 
 Release-pipeline fix. No runtime code changed, so the `2.4.3` and `2.4.2` binaries are the same
