@@ -98,6 +98,10 @@ jobs:
 
   # One manifest across every architecture, published next to the per-target
   # checksums, so a user can verify the whole release with one command.
+  # Neither this job nor `verify` checks out the repository, so the release is
+  # addressed through the API with $GITHUB_REPOSITORY: v2.4.4 failed here with
+  # `fatal: not a git repository`, because `gh` resolves the repository from the
+  # working directory and there is none.
   manifest:
     name: checksum manifest
     needs: build
@@ -105,24 +109,56 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
-      - name: Download the published checksums
-        run: |
-          mkdir -p dist
-          gh release download "$GITHUB_REF_NAME" --dir dist --pattern '*.sha256'
-      - name: Combine them
+      - name: Build the manifest from the published digests
         run: |
           set -euo pipefail
-          cd dist
-          cat ./*.tar.gz.sha256 | sort -k2 > SHA256SUMS
-          cat SHA256SUMS
+          mkdir -p dist
+          curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/tags/$GITHUB_REF_NAME" \
+            -o dist/release.json
+          python3 - <<'PY' > dist/SHA256SUMS
+          import json, sys
+
+          release = json.load(open("dist/release.json"))
+          rows = []
+          for asset in release["assets"]:
+              name = asset["name"]
+              if not name.endswith(".tar.gz"):
+                  continue
+              digest = (asset.get("digest") or "").removeprefix("sha256:")
+              if len(digest) != 64:
+                  sys.exit(f"asset {name} carries no sha256 digest")
+              rows.append(f"{digest}  {name}")
+          for row in sorted(rows, key=lambda row: row.split()[-1]):
+              print(row)
+          PY
+          cat dist/SHA256SUMS
           # Fail here rather than publish a manifest that does not cover every
           # Linux artefact the build job produced.
           for target in x86_64-unknown-linux-gnu x86_64-unknown-linux-musl aarch64-unknown-linux-gnu; do
-            grep -q "rorch-$target.tar.gz" SHA256SUMS
+            grep -q "rorch-$target.tar.gz" dist/SHA256SUMS
           done
       - name: Publish the manifest
         run: |
-          gh release upload "$GITHUB_REF_NAME" dist/SHA256SUMS --clobber
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, sys
+
+          release = json.load(open("dist/release.json"))
+          if any(asset["name"] == "SHA256SUMS" for asset in release["assets"]):
+              print("SHA256SUMS already published")
+              sys.exit(0)
+          open("dist/release_id", "w").write(str(release["id"]))
+          PY
+          if [ -f dist/release_id ]; then
+            curl -fsSL -X POST \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Content-Type: application/octet-stream" \
+              --data-binary @dist/SHA256SUMS \
+              "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$(cat dist/release_id)/assets?name=SHA256SUMS" \
+              -o dist/upload.json
+            python3 -c 'import json; d = json.load(open("dist/upload.json")); print("published", d["name"], d["size"], "bytes")'
+          fi
 
   # Re-downloads exactly what a user would get and checks it end to end.
   verify:
@@ -134,8 +170,26 @@ jobs:
     steps:
       - name: Download every asset
         run: |
+          set -euo pipefail
           mkdir -p dist
-          gh release download "$GITHUB_REF_NAME" --dir dist --clobber
+          curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/tags/$GITHUB_REF_NAME" \
+            -o dist/release.json
+          python3 - <<'PY'
+          import json, os, urllib.request
+
+          release = json.load(open("dist/release.json"))
+          token = os.environ["GH_TOKEN"]
+          for asset in release["assets"]:
+              request = urllib.request.Request(
+                  asset["url"],
+                  headers={"Authorization": "Bearer " + token,
+                           "Accept": "application/octet-stream"},
+              )
+              with urllib.request.urlopen(request) as response, open("dist/" + asset["name"], "wb") as handle:
+                  handle.write(response.read())
+              print("downloaded", asset["name"])
+          PY
           ls -l dist
       - name: Every per-target checksum matches
         run: cd dist && sha256sum -c ./*.tar.gz.sha256
