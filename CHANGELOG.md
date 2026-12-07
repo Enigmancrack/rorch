@@ -12,6 +12,10 @@ All notable changes to this project are documented here. The format follows
 - A self-activating platform wing: `rorch doctor` prints `wing <os> ready|partial · …` with the
   capabilities the running OS must provide (`/dev/fuse` + `fusermount` on Linux, macFUSE +
   `umount` on macOS). Nothing is opted into, and `partial` names the missing piece.
+- `contrib/opencode/agent-rorch.json`: a write-capable OpenCode agent named `rorch`, so worker
+  sessions show up as a `rorch` agent instead of the unnamed `build` default. The shipped
+  default for `coder` stays `explore` (read-only) because the agent has to exist on the target
+  machine first.
 
 ### Fixed
 - Invalid planning output is validated before dispatch. Cyclic graphs, unknown dependencies,

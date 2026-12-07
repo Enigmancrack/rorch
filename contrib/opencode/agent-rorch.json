@@ -1,0 +1,16 @@
+{
+  "agent": {
+    "rorch": {
+      "description": "rorch worker session: write-capable agent for rorch child sessions",
+      "mode": "subagent",
+      "tools": {
+        "write": true,
+        "edit": true,
+        "bash": true,
+        "read": true,
+        "changed-files": true
+      },
+      "variant": "low"
+    }
+  }
+}
