@@ -18,6 +18,13 @@ State of the project for whoever (agent or human) continues next. Companion to
   warnings`, `cargo test --all-targets` (99 tests), `rust-anything spec check .` (6/6 cases) and
   `rustup run 1.89.0 cargo check --all-targets` all pass on the 2.4.4 tree plus the planning and
   run-recovery hardening.
+- **Child session labels:** `[subagent] title_template` defaults to `rorch: {role} · {short} ·
+  {run}`, so orchestrator work is distinguishable from a plain shell in the OpenCode session
+  list. The role stays the session's agent; only the title carries the `rorch:` marker.
+- **Platform wing:** `crate::platform::activate_wing()` switches itself on for the running OS and
+  `rorch doctor` prints `wing <os> ready|partial · …` (`/dev/fuse` + `fusermount` on Linux,
+  macFUSE + `umount` on macOS; `partial` names the missing piece). It never claims support the
+  OS cannot deliver, and it is the single place both platforms report prerequisites from.
 - **macOS gate:** blocked on two independent things. (a) `src/platform.rs` typechecks for
   `aarch64-apple-darwin` and `x86_64-apple-darwin`, and the CI jobs for `macos-13` (Intel) and
   `macos-14` (Apple Silicon) are written, but they are gated behind the `ENABLE_MACOS_CI`

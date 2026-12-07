@@ -215,7 +215,8 @@ inside `[run] allowed_roots`. It is a guardrail for a cooperative agent, not a c
 Role → agent defaults (`[subagent.role_agents]`): `planner→planner`, `researcher→explore`,
 `coder→explore`, `reviewer→code-reviewer`, `tester→e2e-runner`, `writer→doc-updater`.
 Panel titles come from `[subagent] title_template` (`{agent} {role} {role_label} {task}
-{short} {run}`).
+{short} {run}`). The default is `rorch: {role} · {short} · {run}`, so rorch child sessions are
+recognisable as rorch work in the session list instead of looking like another shell.
 
 ## Brain
 

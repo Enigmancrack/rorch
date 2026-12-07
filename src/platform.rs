@@ -1,5 +1,7 @@
 use std::io::Read;
 use std::path::Path;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::thread;
 use std::time::Duration;
@@ -138,6 +140,115 @@ pub(crate) fn mount_present(mountpoint: &Path) -> Result<bool> {
             "mcpfs mount inspection is unsupported on {}",
             std::env::consts::OS
         );
+    }
+}
+
+/// One capability the running OS has to provide before a mount can work.
+pub(crate) struct Finding {
+    pub label: &'static str,
+    pub ok: bool,
+    pub detail: String,
+}
+
+/// The platform wing: the per-OS capabilities rorch needs at runtime.
+///
+/// It switches itself on for the OS the binary runs on, so a user never has to
+/// opt in. `active` says the wing applies to this OS; `ready()` says every
+/// capability it needs is actually present.
+pub(crate) struct Wing {
+    pub os: &'static str,
+    pub active: bool,
+    pub findings: Vec<Finding>,
+}
+
+impl Wing {
+    pub(crate) fn ready(&self) -> bool {
+        self.active && self.findings.iter().all(|finding| finding.ok)
+    }
+
+    pub(crate) fn report(&self) -> String {
+        let parts: Vec<String> = self
+            .findings
+            .iter()
+            .map(|finding| {
+                format!(
+                    "{} {} ({})",
+                    finding.label,
+                    if finding.ok { "ok" } else { "missing" },
+                    finding.detail
+                )
+            })
+            .collect();
+        parts.join(" \u{b7} ")
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn find_in_path(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|dir| dir.join(name))
+        .find(|candidate| candidate.is_file())
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn activate_wing() -> Wing {
+    let fuse = Path::new("/dev/fuse").exists();
+    let fusermount = find_in_path("fusermount3").or_else(|| find_in_path("fusermount"));
+    Wing {
+        os: "linux",
+        active: true,
+        findings: vec![
+            Finding {
+                label: "/dev/fuse",
+                ok: fuse,
+                detail: "/dev/fuse".into(),
+            },
+            Finding {
+                label: "fusermount",
+                ok: fusermount.is_some(),
+                detail: fusermount
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_else(|| "none".into()),
+            },
+        ],
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn activate_wing() -> Wing {
+    let macfuse = Path::new("/Library/Filesystems/macfuse.fs").exists();
+    let umount = find_in_path("umount").or_else(|| {
+        Path::new("/sbin/umount")
+            .exists()
+            .then(|| PathBuf::from("/sbin/umount"))
+    });
+    Wing {
+        os: "macos",
+        active: true,
+        findings: vec![
+            Finding {
+                label: "macFUSE",
+                ok: macfuse,
+                detail: "/Library/Filesystems/macfuse.fs".into(),
+            },
+            Finding {
+                label: "umount",
+                ok: umount.is_some(),
+                detail: umount
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_else(|| "none".into()),
+            },
+        ],
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn activate_wing() -> Wing {
+    Wing {
+        os: std::env::consts::OS,
+        active: false,
+        findings: Vec::new(),
     }
 }
 
