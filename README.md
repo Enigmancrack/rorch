@@ -218,6 +218,11 @@ Panel titles come from `[subagent] title_template` (`{agent} {role} {role_label}
 {short} {run}`). The default is `rorch: {role} · {short} · {run}`, so rorch child sessions are
 recognisable as rorch work in the session list instead of looking like another shell.
 
+Worker sessions are ordinary OpenCode agents, so the agent decides what a worker may do. The
+built-in default for `coder` is `explore`, which cannot write files; for a write-capable worker
+that still carries a `rorch` label, register the agent from `contrib/opencode/agent-rorch.json`
+in `opencode.json` and set `coder = "rorch"`.
+
 ## Brain
 
 `[llm] via = "http"` (default) calls an OpenAI-compatible endpoint directly, with a
