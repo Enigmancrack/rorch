@@ -5,14 +5,17 @@ State of the project for whoever (agent or human) continues next. Companion to
 
 ## Current state
 
-- **Version:** 2.4.2 released as a **Linux** release: tag `v2.4.2`, Linux archives for
+- **Version:** 2.4.3 released as a **Linux** release: tag `v2.4.3`, Linux archives for
   x86_64-gnu, x86_64-musl and aarch64-gnu, each with a sha256 plus a combined `SHA256SUMS`.
+  `v2.4.2` is the same program but shipped only the two x86_64 archives: its aarch64 job died
+  installing the emulator, so 2.4.3 exists purely to publish the missing artefact and the
+  manifest.
   macOS is not part of this release, see the macOS gate below.
 - **Language:** Rust only, no runtime inside the crate besides a running OpenCode server and
   an OpenAI-compatible brain endpoint.
 - **Code gate (Linux, 2026-12-07):** `cargo fmt --check`, `cargo clippy --all-targets -- -D
   warnings`, `cargo test --all-targets` (86 tests), `rust-anything spec check .` (6/6 cases) and
-  `rustup run 1.89.0 cargo check --all-targets` all pass on the 2.4.2 tree.
+  `rustup run 1.89.0 cargo check --all-targets` all pass on the 2.4.3 tree.
 - **macOS gate:** blocked on two independent things. (a) `src/platform.rs` typechecks for
   `aarch64-apple-darwin` and `x86_64-apple-darwin`, and the CI jobs for `macos-13` (Intel) and
   `macos-14` (Apple Silicon) are written, but they are gated behind the `ENABLE_MACOS_CI`
@@ -34,7 +37,7 @@ State of the project for whoever (agent or human) continues next. Companion to
 ```bash
 cargo test                        # offline
 cargo build --release
-./target/release/rorch --version  # rorch 2.4.2
+./target/release/rorch --version  # rorch 2.4.3
 ./target/release/rorch graph      # no server needed
 ./target/release/rorch explain    # needs a config, no server needed
 ```
@@ -95,10 +98,11 @@ viewer gave the prototype, and they need no extra process.
    backend does not compile on macOS at all; (c) only then can a mount be smoke-tested, which
    needs macFUSE to load its kernel extension. Until all three hold, macOS stays unclaimed and
    no macOS archive is added to `release.yml`.
-2. **Re-check the release automation on the next tag.** 2.4.2 added a combined `SHA256SUMS`, a
-   checksum re-verification, a qemu run of the aarch64 binary and a re-download of every
-   published asset to `release.yml`; that job only runs on a tag, so its first real execution is
-   the next release.
+2. **Keep the release pipeline honest.** 2.4.2 added a combined `SHA256SUMS`, a checksum
+   re-verification, a qemu run of the aarch64 binary and a re-download of every published asset;
+   the first tag that ran it (`v2.4.2`) proved the point by failing on the `qemu-user-static`
+   package name, which is what 2.4.3 fixes. Treat a red `manifest` or `verify` job as a blocking
+   release defect, not as noise.
 3. **Upstream the mcpfs panic fix.** The local `vfs/src/mcp.rs` patch (missing `directoryRead`
    key) is required for servers advertising the skills extension; a fresh clone of openai/mcpfs
    still panics until it lands.
