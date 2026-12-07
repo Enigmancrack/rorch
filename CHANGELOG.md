@@ -7,6 +7,13 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- `[subagent] link_parent` (default `true`): after `rorch run` creates a worker session it posts
+  one `subagent` card into the parent session (`POST /api/session/{parent}/synthetic`, the same
+  `<background-result kind="subagent" sessionID=… state="running">` envelope OpenCode writes for
+  its own background subagents), so the TUI can nest the worker under the run instead of showing
+  only the shell command that started rorch. The card is queued with `resume: false` — no extra
+  model call, no waking the chat — and is best effort: an older server without the endpoint logs a
+  warning and the run continues. `RORCH_LINK_PARENT` overrides the flag.
 - Child sessions are titled `rorch: <role> · <brief> · <run tail>` by default, so rorch work is
   recognisable as rorch in the OpenCode session list instead of looking like another shell.
 - A self-activating platform wing: `rorch doctor` prints `wing <os> ready|partial · …` with the

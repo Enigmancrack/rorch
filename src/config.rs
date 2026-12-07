@@ -121,6 +121,8 @@ pub struct Config {
     pub override_agent: String,
     /// Create worker sessions as top-level sessions instead of children of the current chat.
     pub top_level: bool,
+    /// Post a `subagent` card into the parent session so the TUI nests the worker under the run.
+    pub link_parent: bool,
     pub title_template: String,
     pub api_url: String,
     pub api_password: String,
@@ -192,6 +194,7 @@ impl Default for Config {
             // Children by default: workers are parallel sub-agents of the run that started them,
             // which is how the TUI panel and the mobile app present sub-agents.
             top_level: false,
+            link_parent: true,
             title_template: "rorch: {role} · {short} · {run}".into(),
             api_url: String::new(),
             api_password: String::new(),
@@ -270,6 +273,7 @@ struct SubagentSection {
     title_template: Option<String>,
     agent: Option<String>,
     top_level: Option<bool>,
+    link_parent: Option<bool>,
     #[serde(default)]
     role_agents: HashMap<String, String>,
 }
@@ -426,6 +430,9 @@ impl Config {
         if let Some(v) = sub.top_level {
             self.top_level = v;
         }
+        if let Some(v) = sub.link_parent {
+            self.link_parent = v;
+        }
 
         if let Some(v) = raw.api.url {
             self.api_url = v;
@@ -524,6 +531,9 @@ impl Config {
         }
         if let Some(v) = env_parsed("RETENTION_DAYS") {
             self.retention_days = v;
+        }
+        if let Some(v) = env_bool("LINK_PARENT") {
+            self.link_parent = v;
         }
         if let Some(v) = env_bool("KEEP_CHILDREN") {
             self.keep_children = v;
@@ -665,6 +675,15 @@ mod tests {
             assert_eq!(cfg.agent_for(role), "rorch");
         }
         assert!(cfg.parent_session().is_empty());
+    }
+
+    #[test]
+    fn link_parent_defaults_on_and_the_flag_turns_it_off() {
+        assert!(Config::default().link_parent);
+        let raw: RawConfig = toml::from_str("[subagent]\nlink_parent = false\n").unwrap();
+        let mut cfg = Config::default();
+        cfg.apply_raw(raw);
+        assert!(!cfg.link_parent);
     }
 
     #[test]
