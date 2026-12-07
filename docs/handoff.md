@@ -105,7 +105,9 @@ viewer gave the prototype, and they need no extra process.
    emulator step could not run on the runner; 2.4.4 checks the aarch64 binary statically and
    runs `--version` only where the binary can execute. Treat a red `manifest` or `verify` job as
    a blocking release defect, not as noise, and never publish a tag whose build matrix is
-   incomplete.
+   incomplete. `v2.4.4` proved the point once more: the manifest job ran `gh release ...` in a
+   workspace with no checkout and died with `fatal: not a git repository`; the jobs now talk to
+   the API with `$GITHUB_REPOSITORY`, and `SHA256SUMS` for `v2.4.4` had to be attached by hand.
 3. **Upstream the mcpfs panic fix.** The local `vfs/src/mcp.rs` patch (missing `directoryRead`
    key) is required for servers advertising the skills extension; a fresh clone of openai/mcpfs
    still panics until it lands.
