@@ -99,6 +99,10 @@ risks with `file:line`).
 | `bus ask\|inbox\|log` | agent-to-agent questions through the orchestrator |
 | `mcpfs mount\|status\|umount` | mount enabled MCP servers from the OpenCode config as read-only tool files |
 
+`resume` also retries unfinished runs previously marked `failed`. Child session IDs are
+checkpointed before prompts are sent; if a live session cannot be inspected or interrupted,
+resume stops rather than dispatching a possible second writer.
+
 Exit codes: `0` the command ran (the verdict says whether it passed), `1` infrastructure
 error, `2` bad CLI usage. An `unverified` verdict (the brain was unreachable during
 verification) exits `1` only when no task completed; when the workers finished it exits `0`
@@ -113,6 +117,9 @@ models (exponential backoff with jitter); other 4xx fail fast. Each failed reque
 with model, status and elapsed time, and recorded as a `warn` event visible in `rorch logs`.
 A planning outage degrades to one local `coder` task carrying the goal and acceptance
 criteria; a verification outage yields `unverified` instead of a false `fail`.
+Planner output is checked before dispatch (task IDs, roles, dependency references, task limit,
+and cycles). An invalid plan gets one repair request; if it is still invalid, rorch records
+`planning degraded` and continues with the same local `coder` fallback.
 `rorch run --no-brain` skips every LLM call up front and uses the same local plan, which is
 the intended mode while the brain endpoint is down.
 

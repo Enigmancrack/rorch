@@ -52,7 +52,14 @@ Rust replacement for the earlier Python/LangGraph prototype of the same tool.
 - A worker that exceeds `[run] task_timeout` (default 1800 s) is interrupted
   (`POST /api/session/{id}/interrupt`) and recorded as a failed result; the run
   continues with the remaining workers.
-- Invalid plan JSON: one repair attempt, then a single researcher task as fallback.
+- Invalid planning output: validate task IDs, roles, task count, dependency references and
+  cycles before dispatch; make one repair attempt with the validation reason, then continue with
+  a single local `coder` task carrying the goal and acceptance criteria. Record the degradation.
+- A dispatch wave with no ready tasks while tasks remain unfinished is an error, not a successful
+  transition to synthesis.
+- Resume retries unfinished runs marked `failed`. Persist child session IDs before sending work;
+  if a running session cannot be inspected or interrupted, stop without dispatching a duplicate
+  worker. Corrupt acceptance/dependency data in the ledger is an explicit load error.
 - SIGINT/SIGTERM: every live child session is interrupted, the run is stored as
   `cancelled`, exit 0.
 - An engine restart mid-run is detected from the service pid; the run ends

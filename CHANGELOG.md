@@ -4,6 +4,19 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+- Invalid planning output is validated before dispatch. Cyclic graphs, unknown dependencies,
+  duplicate IDs, unsupported roles, and empty or oversized plans receive one repair attempt,
+  then degrade to a logged local `coder` task with the goal and acceptance criteria.
+- Dispatch now fails clearly if no task is ready while unfinished tasks remain, rather than
+  synthesizing an incomplete run.
+- Child session IDs are checkpointed before prompts are sent. Resume retries unfinished failed
+  runs and refuses to re-dispatch a live task when its session cannot be inspected/interrupted.
+- Corrupt acceptance criteria or dependency JSON in the ledger is reported as a load error
+  instead of silently becoming an empty list.
+
 ## [2.4.1] — 2026-12-06
 
 Two defects the 2.4.0 CI run exposed, both shipped in the same release line.

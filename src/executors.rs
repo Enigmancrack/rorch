@@ -18,6 +18,7 @@ use crate::brain::Brain;
 use crate::bus::Bus;
 use crate::config::Config;
 use crate::model::{RunState, Task, TaskResult};
+use crate::store::Store;
 use crate::tools;
 use owo_colors::OwoColorize;
 
@@ -60,6 +61,7 @@ pub struct RealWorker {
     api: Arc<Api>,
     brain: Arc<dyn Brain>,
     bus: Arc<Bus>,
+    store: Store,
     live: LiveSessions,
     stream: bool,
 }
@@ -70,6 +72,7 @@ impl RealWorker {
         api: Arc<Api>,
         brain: Arc<dyn Brain>,
         bus: Arc<Bus>,
+        store: Store,
         live: LiveSessions,
         stream: bool,
     ) -> Self {
@@ -78,6 +81,7 @@ impl RealWorker {
             api,
             brain,
             bus,
+            store,
             live,
             stream,
         }
@@ -92,6 +96,60 @@ impl RealWorker {
             round: state.round,
             ..Default::default()
         }
+    }
+
+    fn session_error(
+        &self,
+        task: &Task,
+        state: &RunState,
+        session: &str,
+        message: impl Into<String>,
+    ) -> TaskResult {
+        let mut result = self.error(task, state, message);
+        result.session_id = Some(session.to_string());
+        result
+    }
+
+    async fn interrupt_failed_session(&self, session: &str) -> std::result::Result<(), String> {
+        match self.api.interrupt(session).await {
+            Ok(()) => {
+                self.live.lock().await.remove(session);
+                Ok(())
+            }
+            Err(err) => Err(format!("could not interrupt session {session}: {err}")),
+        }
+    }
+
+    async fn checkpoint_session(
+        &self,
+        task: &Task,
+        state: &RunState,
+        session: &str,
+    ) -> std::result::Result<(), String> {
+        if let Err(err) = self
+            .store
+            .set_task_status(
+                &state.run_id,
+                state.round,
+                &task.id,
+                "running",
+                Some(session),
+            )
+            .await
+        {
+            let interruption = self.interrupt_failed_session(session).await;
+            return Err(match interruption {
+                Ok(()) => format!(
+                    "could not persist session {session} for task {}: {err}; session interrupted",
+                    task.id
+                ),
+                Err(interrupt_err) => format!(
+                    "could not persist session {session} for task {}: {err}; {interrupt_err}",
+                    task.id
+                ),
+            });
+        }
+        Ok(())
     }
 
     async fn brief(&self, task: &Task, state: &RunState) -> String {
@@ -186,38 +244,46 @@ impl RealWorker {
             );
         }
         self.live.lock().await.insert(session.clone());
+        if let Err(err) = self.checkpoint_session(task, state, &session).await {
+            return self.session_error(task, state, &session, err);
+        }
         if let Err(err) = self.api.prompt(&session, &prompt).await {
-            self.live.lock().await.remove(&session);
-            return self.error(
-                task,
-                state,
-                format!("session prompt failed ({session}): {err}"),
-            );
+            let interruption = self.interrupt_failed_session(&session).await;
+            let message = match interruption {
+                Ok(()) => format!("session prompt failed ({session}): {err}; session interrupted"),
+                Err(interrupt_err) => {
+                    format!("session prompt failed ({session}): {err}; {interrupt_err}")
+                }
+            };
+            return self.session_error(task, state, &session, message);
         }
         let timeout = Duration::from_secs(self.cfg.task_timeout);
         let info = match self.api.wait_idle(&session, started, timeout).await {
             Ok(info) => info,
             Err(err) => {
-                let _ = self.api.interrupt(&session).await;
-                self.live.lock().await.remove(&session);
+                let interruption = self.interrupt_failed_session(&session).await;
                 let _ = self.api.export(&session).await;
-                return self.error(
-                    task,
-                    state,
-                    format!(
-                        "session timeout after {}s (agent {agent}, {session}): {err}",
+                let message = match interruption {
+                    Ok(()) => format!(
+                        "session timeout after {}s (agent {agent}, {session}): {err}; session interrupted",
                         self.cfg.task_timeout
                     ),
-                );
+                    Err(interrupt_err) => format!(
+                        "session timeout after {}s (agent {agent}, {session}): {err}; {interrupt_err}",
+                        self.cfg.task_timeout
+                    ),
+                };
+                return self.session_error(task, state, &session, message);
             }
         };
         let (text, tokens, cost) = match self.api.export_text(&session).await {
             Ok(export) => export,
             Err(err) => {
                 self.live.lock().await.remove(&session);
-                return self.error(
+                return self.session_error(
                     task,
                     state,
+                    &session,
                     format!("session export failed ({session}): {err}"),
                 );
             }
@@ -279,6 +345,12 @@ impl RealWorker {
                 }
             }
         };
+
+        if let Some(session_id) = &session
+            && let Err(err) = self.checkpoint_session(task, state, session_id).await
+        {
+            return self.session_error(task, state, session_id, err);
+        }
 
         if session.is_none() {
             tracing::warn!(
@@ -616,6 +688,7 @@ fn now_ms() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::RunState;
 
     #[test]
     fn subagent_runs_in_the_child_session_and_is_never_archived() {
@@ -643,5 +716,52 @@ mod tests {
             args.windows(2)
                 .any(|w| w[0] == "--title" && w[1] == "my title")
         );
+    }
+
+    #[tokio::test]
+    async fn created_child_session_is_checkpointed_on_its_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config {
+            api_url: "http://127.0.0.1:1".into(),
+            api_password: "test".into(),
+            ..Config::default()
+        };
+        let store = Store::in_memory().await.unwrap();
+        store
+            .upsert_run("run-checkpoint", "goal", &[])
+            .await
+            .unwrap();
+        let task = Task::work("t1", "coder", "work");
+        store
+            .save_tasks("run-checkpoint", 0, std::slice::from_ref(&task))
+            .await
+            .unwrap();
+        let api = Arc::new(Api::new(&cfg).unwrap());
+        let bus = Arc::new(
+            Bus::open("run-checkpoint", &dir.path().join("bus.sqlite"))
+                .await
+                .unwrap(),
+        );
+        let live = Arc::new(Mutex::new(HashSet::new()));
+        let worker = RealWorker::new(
+            cfg,
+            api,
+            Arc::new(crate::brain::DisabledBrain),
+            bus,
+            store.clone(),
+            live,
+            false,
+        );
+        let state = RunState::new("run-checkpoint", "goal", Vec::new());
+
+        worker
+            .checkpoint_session(&task, &state, "ses_checkpointed")
+            .await
+            .unwrap();
+
+        let rows = store.task_rows("run-checkpoint", 0).await.unwrap();
+        assert!(rows.iter().any(|(id, status, session)| {
+            id == "t1" && status == "running" && session.as_deref() == Some("ses_checkpointed")
+        }));
     }
 }
