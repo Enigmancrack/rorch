@@ -52,11 +52,19 @@ sha256sum -c rorch-x86_64-unknown-linux-gnu.tar.gz.sha256
 tar xzf rorch-x86_64-unknown-linux-gnu.tar.gz && install -m755 rorch ~/.local/bin/rorch
 ```
 
-Requirements: Linux (the process-group kill and SIGTERM handling are `cfg(unix)`), Rust `1.89`
+Requirements: Linux, Rust `1.89`
 or newer to build, a running OpenCode server (`~/.local/state/opencode/service.json`, or
 `RORCH_API_URL` + `RORCH_API_PASSWORD`) and an OpenAI-compatible brain endpoint for `[llm]
-base_url`. `mcpfs` additionally needs `/dev/fuse`, `fusermount3` and the `mcpfs-fusefs` binary.
-`rorch doctor` checks all of it and exits non-zero when something is missing.
+base_url`. `mcpfs` additionally needs the platform FUSE implementation and a compatible
+`mcpfs-fusefs` binary; Linux uses `/dev/fuse` and `fusermount3`.
+
+macOS is **not supported in this release**. The platform code exists — process liveness, mount
+inspection and unmounting work without `/proc`, and `rorch doctor` reports macFUSE and `umount`
+— and CI is ready to build and test it natively on Intel and Apple Silicon, but that job is
+disabled by default: this account cannot use GitHub-hosted macOS runners, and the external
+`mcpfs` backend cannot be built against macFUSE anyway (`fuser 0.16` without the `libfuse`
+feature panics on non-Linux targets). macOS archives are therefore not published.
+`rorch doctor` reports platform-specific prerequisites.
 
 
 ## Quick start
@@ -163,9 +171,13 @@ wait = 45
 servers = ["rust-anything", "context7"]        # optional default --only
 ```
 
-Requirements: `/dev/fuse`, `fusermount3`, and the `mcpfs-fusefs` binary (`cargo build --release`
-in the mcpfs checkout; rorch looks in `[mcpfs] binary`, `~/mcpfs/target/release`, then `PATH`,
-then `--binary`). `mount` and `umount` take an exclusive lock on the state directory, so a
+Requirements: on Linux, `/dev/fuse`, `fusermount3` and `mcpfs-fusefs`; on macOS, macFUSE,
+`umount` and an `mcpfs-fusefs` build compatible with macFUSE — which does not exist yet, so
+`mcpfs` is Linux-only for now. CI runs a macOS job that records the exact backend build failure
+rather than pretending the mount works. Build the binary with
+`cargo build --release` in the mcpfs checkout; rorch looks in `[mcpfs] binary`,
+`~/mcpfs/target/release`, then `PATH`, then `--binary`. `mount` and `umount` take an exclusive
+lock on the state directory, so a
 concurrent invocation waits instead of racing the state files. Discovery runs once per mount, a
 slow server delays the whole catalog, and a changed server list needs a remount. Overrides:
 `RORCH_OPENCODE_CONFIG`, `RORCH_MCPFS_HOME`, `RORCH_MCPFS_BIN`.
