@@ -2,7 +2,7 @@
   "agent": {
     "rorch": {
       "description": "rorch worker session: write-capable agent for rorch child sessions",
-      "mode": "primary",
+      "mode": "subagent",
       "tools": {
         "write": true,
         "edit": true,
