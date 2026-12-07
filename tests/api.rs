@@ -147,3 +147,67 @@ async fn health_counts_sessions() {
     let api = Api::new(&cfg(&server)).unwrap();
     assert_eq!(api.health().await.unwrap(), 2);
 }
+
+#[tokio::test]
+async fn link_subagent_posts_one_card_per_worker() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/session"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data":{"id":"ses_child1"}})))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/session/ses_parent/synthetic"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data":{}})))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let api = Api::new(&cfg(&server)).unwrap();
+    let child = api
+        .create_session("ses_parent", "rorch: coder · task · run", "rorch", None)
+        .await
+        .unwrap();
+    assert_eq!(child, "ses_child1");
+    api.link_subagent("ses_parent", &child, "rorch: coder · task · run", "rorch")
+        .await
+        .unwrap();
+
+    let requests = server.received_requests().await.unwrap();
+    let card: Vec<&Request> = requests
+        .iter()
+        .filter(|request| request.url.path() == "/api/session/ses_parent/synthetic")
+        .collect();
+    assert_eq!(card.len(), 1);
+    let body: serde_json::Value = serde_json::from_slice(&card[0].body).unwrap();
+    assert_eq!(body["id"], "msg_rorch_child1");
+    assert_eq!(body["description"], "rorch: coder · task · run");
+    assert_eq!(body["resume"], false);
+    assert_eq!(body["metadata"]["source"], "subagent");
+    assert_eq!(body["metadata"]["childID"], "ses_child1");
+    assert_eq!(body["metadata"]["agent"], "rorch");
+    assert_eq!(body["metadata"]["state"], "running");
+    let text = body["text"].as_str().unwrap();
+    assert!(text.starts_with("<background-result kind=\"subagent\""));
+    assert!(text.contains("sessionID=\"ses_child1\""));
+}
+
+#[tokio::test]
+async fn link_subagent_missing_endpoint_is_an_error_but_not_a_panic() {
+    let server = MockServer::start().await;
+    let api = Api::new(&cfg(&server)).unwrap();
+    let error = api
+        .link_subagent("ses_parent", "ses_child1", "title", "rorch")
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("not found"), "{error}");
+}
+
+#[test]
+fn worker_card_id_is_stable_per_child() {
+    let first = rorch::api::subagent_card_id("ses_child1");
+    let second = rorch::api::subagent_card_id("ses_child1");
+    assert_eq!(first, second);
+    assert_eq!(first, "msg_rorch_child1");
+    assert_ne!(first, rorch::api::subagent_card_id("ses_child2"));
+}

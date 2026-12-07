@@ -244,6 +244,7 @@ impl RealWorker {
             );
         }
         self.live.lock().await.insert(session.clone());
+        self.link_parent(&parent, &session, &title, &agent).await;
         if let Err(err) = self.checkpoint_session(task, state, &session).await {
             return self.session_error(task, state, &session, err);
         }
@@ -313,6 +314,22 @@ impl RealWorker {
         }
     }
 
+    /// Record the worker in the parent session so the TUI can show it as a subagent card.
+    /// Best effort: a server without the synthetic endpoint (older build) must never fail a
+    /// worker, so any error is a warning and the run continues exactly as before.
+    async fn link_parent(&self, parent: &str, child: &str, title: &str, agent: &str) {
+        if !self.cfg.link_parent || parent.is_empty() {
+            return;
+        }
+        if let Err(err) = self.api.link_subagent(parent, child, title, agent).await {
+            tracing::warn!(
+                %err,
+                %child,
+                "parent session cannot record the subagent card; worker keeps running unlinked"
+            );
+        }
+    }
+
     async fn release_session(&self, session: &Option<String>, delete: bool) {
         if let Some(id) = session {
             self.live.lock().await.remove(id);
@@ -338,6 +355,7 @@ impl RealWorker {
             match self.api.create_session(&parent, &title, &agent, None).await {
                 Ok(id) => {
                     self.live.lock().await.insert(id.clone());
+                    self.link_parent(&parent, &id, &title, &agent).await;
                     Some(id)
                 }
                 Err(err) => {
@@ -716,6 +734,88 @@ mod tests {
             args.windows(2)
                 .any(|w| w[0] == "--title" && w[1] == "my title")
         );
+    }
+
+    #[tokio::test]
+    async fn a_parent_without_the_synthetic_endpoint_never_fails_the_worker() {
+        let server = wiremock::MockServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config {
+            api_url: server.uri(),
+            api_password: "test".into(),
+            link_parent: true,
+            ..Config::default()
+        };
+        let worker = RealWorker::new(
+            cfg,
+            Arc::new(
+                Api::new(&Config {
+                    api_url: server.uri(),
+                    api_password: "test".into(),
+                    ..Config::default()
+                })
+                .unwrap(),
+            ),
+            Arc::new(crate::brain::DisabledBrain),
+            Arc::new(
+                Bus::open("run-link", &dir.path().join("bus.sqlite"))
+                    .await
+                    .unwrap(),
+            ),
+            Store::in_memory().await.unwrap(),
+            Arc::new(Mutex::new(HashSet::new())),
+            false,
+        );
+        // No mock mounted: the endpoint answers 404. The helper must swallow it.
+        worker
+            .link_parent("ses_parent", "ses_child", "title", "rorch")
+            .await;
+        assert_eq!(
+            server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|r| r.url.path() == "/api/session/ses_parent/synthetic")
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn link_parent_flag_off_posts_nothing() {
+        let server = wiremock::MockServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config {
+            api_url: server.uri(),
+            api_password: "test".into(),
+            link_parent: false,
+            ..Config::default()
+        };
+        let worker = RealWorker::new(
+            cfg,
+            Arc::new(
+                Api::new(&Config {
+                    api_url: server.uri(),
+                    api_password: "test".into(),
+                    ..Config::default()
+                })
+                .unwrap(),
+            ),
+            Arc::new(crate::brain::DisabledBrain),
+            Arc::new(
+                Bus::open("run-link-off", &dir.path().join("bus.sqlite"))
+                    .await
+                    .unwrap(),
+            ),
+            Store::in_memory().await.unwrap(),
+            Arc::new(Mutex::new(HashSet::new())),
+            false,
+        );
+        worker
+            .link_parent("ses_parent", "ses_child", "title", "rorch")
+            .await;
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]

@@ -224,7 +224,7 @@ built-in default for `coder` is `explore`, which cannot write files; for a write
 that still carries a `rorch` label, register the agent from `contrib/opencode/agent-rorch.json`
 in `opencode.json` and set `coder = "rorch"`.
 
-Two options make every session show up as one labelled agent instead of nested work:
+Options that decide how worker sessions show up:
 
 - `[subagent] agent = "rorch"` overrides the per-role mapping, so planner, researcher, coder,
   reviewer, tester and writer all run as the same agent.
@@ -232,6 +232,13 @@ Two options make every session show up as one labelled agent instead of nested w
   run as parallel sub-agents of the run that started them — visible in the TUI panel and as
   sub-agent sessions elsewhere, not as separate top-level sessions. Set it to `true` when you
   want them in the main session list instead.
+- `[subagent] link_parent` (default `true`) posts a `subagent` card into the parent session as
+  soon as a worker session exists, so the worker shows up under the run that started it instead
+  of only as the shell command. The card reuses the envelope the OpenCode server writes for its
+  own background subagents (`<background-result kind="subagent" sessionID=… state="running">`)
+  and is queued with `resume: false`: it never wakes the chat it belongs to and costs no model
+  call, so it appears in the parent transcript on the parent's next turn. It needs a parent session, so it does nothing when `top_level = true` or when rorch runs
+  outside an OpenCode session. A server too old to know `/synthetic` only logs a warning.
 
 `install.sh` registers the `rorch` agent from `contrib/opencode/agent-rorch.json` in
 `~/.config/opencode/opencode.json` (idempotent, keeps a `.bak-rorch` copy), so a fresh install
@@ -277,13 +284,15 @@ fallback = ["gpt-4o-mini"]
 opencode_bin = "opencode"
 title_template = "[rorch] {agent} · {role} · {short}"
 auto_approve = true
+link_parent = true
 ```
 
 Environment: `RORCH_BASE_URL`, `RORCH_API_KEY`, `RORCH_MODEL`, `RORCH_VIA`,
 `RORCH_EXECUTOR`, `RORCH_TASK_TIMEOUT`, `RORCH_BRAIN_TIMEOUT`, `RORCH_MAX_PARALLEL`,
 `RORCH_MAX_TASKS`, `RORCH_MAX_ROUNDS`, `RORCH_MAX_CONSULTS`, `RORCH_WORKDIR`,
 `RORCH_OPENCODE_BIN`, `RORCH_SUBAGENT_MODEL`, `RORCH_API_URL`, `RORCH_API_PASSWORD`,
-`RORCH_STORE`, `RORCH_BUS_DB`, `RORCH_KEEP_CHILDREN`, `RORCH_RETENTION_DAYS`,
+`RORCH_STORE`, `RORCH_BUS_DB`, `RORCH_KEEP_CHILDREN`, `RORCH_LINK_PARENT`,
+`RORCH_RETENTION_DAYS`,
 `RORCH_FALLBACK_MODELS`, `RORCH_CONFIG`, `RORCH_PARENT_SESSION`.
 
 State: `~/.local/share/rorch/runs.sqlite` (`runs`, `tasks`, `results`, `events`) and

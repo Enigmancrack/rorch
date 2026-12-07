@@ -282,6 +282,47 @@ impl Api {
         Ok(id)
     }
 
+    /// Tell `parent` that `child` is a worker running under it, using the same
+    /// `<background-result kind="subagent">` envelope the OpenCode server writes for its own
+    /// background subagents. Sent with `resume: false`, so the card lands in the parent's inbox
+    /// and the TUI shows it on the parent's next turn instead of waking the operator's chat with
+    /// an extra model call per worker.
+    ///
+    /// The message id is derived from the child id: sending the same worker again returns the
+    /// original card instead of adding a second one.
+    pub async fn link_subagent(
+        &self,
+        parent: &str,
+        child: &str,
+        title: &str,
+        agent: &str,
+    ) -> Result<()> {
+        if parent.is_empty() || child.is_empty() {
+            bail!("link subagent needs both parent and child session ids");
+        }
+        let label = attribute_safe(title);
+        let text = format!(
+            "<background-result kind=\"subagent\" sessionID=\"{child}\" state=\"running\" \
+             description=\"{label}\">\nSubagent {agent} is running in session {child} \
+             ({label}).\n</background-result>"
+        );
+        let body = json!({
+            "id": subagent_card_id(child),
+            "text": text,
+            "description": title,
+            "metadata": {
+                "source": "subagent",
+                "childID": child,
+                "agent": agent,
+                "state": "running",
+            },
+            "resume": false,
+        });
+        self.post(&format!("/api/session/{parent}/synthetic"), Some(&body), 30)
+            .await?;
+        Ok(())
+    }
+
     pub async fn prompt(&self, session: &str, text: &str) -> Result<()> {
         let body = json!({ "text": text });
         self.post(&format!("/api/session/{session}/prompt"), Some(&body), 60)
@@ -468,6 +509,31 @@ fn unwrap_data(value: Value) -> Value {
         },
         other => other,
     }
+}
+
+/// Stable message id for a worker card: `msg_` + the alphanumeric tail of the child session id.
+/// Posting the same worker twice therefore returns the original card.
+pub fn subagent_card_id(child: &str) -> String {
+    let tail: String = child
+        .strip_prefix("ses_")
+        .unwrap_or(child)
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect();
+    format!("msg_rorch_{tail}")
+}
+
+/// Keep a title safe inside the `description="…"` attribute of the card envelope.
+fn attribute_safe(text: &str) -> String {
+    text.chars()
+        .map(|c| match c {
+            '"' => '\'',
+            '<' => '(',
+            '>' => ')',
+            '\n' | '\r' | '\t' => ' ',
+            other => other,
+        })
+        .collect()
 }
 
 pub fn service_file_path() -> PathBuf {
