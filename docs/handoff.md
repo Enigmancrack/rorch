@@ -5,13 +5,18 @@ State of the project for whoever (agent or human) continues next. Companion to
 
 ## Current state
 
-- **Version:** 2.4.1 (tag `v2.4.1`), Linux archives for x86_64-gnu, x86_64-musl and
-  aarch64-gnu, each with a sha256.
+- **Version:** 2.4.2 prepared on `special-happiness`, **not tagged and not released**: the macOS
+  gate is blocked, so no release was cut. The last published release is 2.4.1 (tag `v2.4.1`),
+  Linux archives for x86_64-gnu, x86_64-musl and aarch64-gnu, each with a sha256.
 - **Language:** Rust only, no runtime inside the crate besides a running OpenCode server and
   an OpenAI-compatible brain endpoint.
-- **Code gate:** the last published release passed its gates. The current Linux checkout is
-  being hardened; the macOS paths are implemented but still need native CI and mcpfs backend
-  verification before they can be called supported.
+- **Code gate (Linux, 2026-12-07):** `cargo fmt --check`, `cargo clippy --all-targets -- -D
+  warnings`, `cargo test --all-targets` (86 tests), `rust-anything spec check .` (6/6 cases) and
+  `rustup run 1.89.0 cargo check --all-targets` all pass on the 2.4.2 tree.
+- **macOS gate:** blocked, see below. `src/platform.rs` typechecks for both
+  `aarch64-apple-darwin` and `x86_64-apple-darwin`, native CI jobs exist for `macos-13` (Intel)
+  and `macos-14` (Apple Silicon), but no native macOS build has been run yet and the `mcpfs`
+  backend cannot be built against macFUSE.
 - **Spec gate:** `rust-anything spec check .` with six approved CLI cases (the `version` and
   `mcpfs_help` snapshots were approved on 2026-12-05).
 - **Coverage of behaviour:** API client (retry, poll, interrupt, export, bounded bodies), full
@@ -26,7 +31,7 @@ State of the project for whoever (agent or human) continues next. Companion to
 ```bash
 cargo test                        # offline
 cargo build --release
-./target/release/rorch --version  # rorch 2.4.1
+./target/release/rorch --version  # rorch 2.4.2
 ./target/release/rorch graph      # no server needed
 ./target/release/rorch explain    # needs a config, no server needed
 ```
@@ -36,8 +41,14 @@ With a live OpenCode server: `rorch doctor --deep`, then one small
 
 ## Known limitations
 
-- Linux is supported. macOS adaptations are in progress and are not yet validated by native CI.
-  Windows is not supported or tested.
+- Linux is supported and released. macOS is **not** supported and not released: the platform
+  adapters are implemented and native CI runs them, but the `mcpfs` backend cannot be built
+  against macFUSE and no native macOS build has been verified yet. Windows is not supported or
+  tested. Concretely, `mcpfs-fusefs` uses `fuser 0.16` without the `libfuse` feature, and
+  fuser's build script has
+  `#[cfg(all(not(feature = "libfuse"), not(target_os = "linux")))] unimplemented!()`, so on
+  macOS the backend build panics before compiling. Unblocking it requires macFUSE 4 headers plus
+  the `libfuse` feature upstream in `Enigmancrack/mcpfs`; nothing in rorch can fix it.
 - Single machine, single user. The store is SQLite WAL; do not put it on a network share.
 - The in-process `tools` executor is read-only by design: the shell is an allowlist plus a path
   jail, a guardrail against an accidental write, not an isolation boundary. A hostile model
@@ -74,12 +85,21 @@ viewer gave the prototype, and they need no extra process.
 
 ## Open work / next steps
 
-1. **Validate macOS support.** Add native macOS CI and verify the external mcpfs backend with
-   macFUSE before claiming full macOS support or publishing a release.
-2. **Upstream the mcpfs panic fix.** The local `vfs/src/mcp.rs` patch (missing `directoryRead`
+1. **Unblock macOS.** Two independent blockers, in order: (a) `Enigmancrack/mcpfs` must enable
+   `fuser`'s `libfuse` feature and build against macFUSE 4 (`pkg-config fuse`), otherwise the
+   backend does not compile on macOS at all; (b) only then can a mount be smoke-tested, which
+   needs macFUSE to load its kernel extension — impossible on GitHub-hosted runners, so it needs
+   a real Mac or a self-hosted runner. Until both hold, macOS stays unclaimed and no macOS
+   archive is added to `release.yml`.
+2. **Rebuild 2.4.2 for release.** The tree is version 2.4.2 with green Linux gates; cutting the
+   tag is blocked on item 1. Once macOS is either verified or explicitly dropped from the
+   release scope, tag `v2.4.2` and let `release.yml` publish (it now writes a combined
+   `SHA256SUMS`, verifies every checksum, runs the aarch64 binary under qemu and re-verifies the
+   published assets).
+3. **Upstream the mcpfs panic fix.** The local `vfs/src/mcp.rs` patch (missing `directoryRead`
    key) is required for servers advertising the skills extension; a fresh clone of openai/mcpfs
    still panics until it lands.
-3. **`doctor --fix`.** Repairs now only report; an opt-in repair path (rewrite a clamped config,
+4. **`doctor --fix`.** Repairs now only report; an opt-in repair path (rewrite a clamped config,
    restart a stale mcpfs mount) is the obvious next step.
 
 ## Environment assumptions

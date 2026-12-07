@@ -50,11 +50,9 @@ pub(crate) fn process_matches(pid: u32, expected: &str) -> Result<bool> {
 
     #[cfg(target_os = "macos")]
     let command = {
-        let output = run_bounded(
-            Command::new("ps").args(["-p", &pid.to_string(), "-o", "command="]),
-            "inspect mcpfs process with ps",
-            Duration::from_secs(5),
-        )?;
+        let mut ps = Command::new("ps");
+        ps.arg("-p").arg(pid.to_string()).args(["-o", "command="]);
+        let output = run_bounded(ps, "inspect mcpfs process with ps", Duration::from_secs(5))?;
         if !output.status.success() {
             return Ok(false);
         }
@@ -140,6 +138,14 @@ pub(crate) fn mount_present(mountpoint: &Path) -> Result<bool> {
             "mcpfs mount inspection is unsupported on {}",
             std::env::consts::OS
         );
+    }
+}
+
+pub(crate) fn unmount_hint(mountpoint: &Path) -> String {
+    if cfg!(target_os = "macos") {
+        format!("umount -f {}", mountpoint.display())
+    } else {
+        format!("fusermount3 -uz -- {}", mountpoint.display())
     }
 }
 

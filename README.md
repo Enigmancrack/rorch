@@ -52,13 +52,17 @@ sha256sum -c rorch-x86_64-unknown-linux-gnu.tar.gz.sha256
 tar xzf rorch-x86_64-unknown-linux-gnu.tar.gz && install -m755 rorch ~/.local/bin/rorch
 ```
 
-Requirements: Linux, or macOS (support code is in progress and still needs native CI
-verification), Rust `1.89`
+Requirements: Linux, Rust `1.89`
 or newer to build, a running OpenCode server (`~/.local/state/opencode/service.json`, or
 `RORCH_API_URL` + `RORCH_API_PASSWORD`) and an OpenAI-compatible brain endpoint for `[llm]
 base_url`. `mcpfs` additionally needs the platform FUSE implementation and a compatible
-`mcpfs-fusefs` binary; Linux uses `/dev/fuse` and `fusermount3`, while macOS uses macFUSE.
-The macOS compatibility of the external `mcpfs-fusefs` backend must be verified separately.
+`mcpfs-fusefs` binary; Linux uses `/dev/fuse` and `fusermount3`.
+
+macOS is **not supported in this release**. The platform code exists — process liveness, mount
+inspection and unmounting work without `/proc`, and `rorch doctor` reports macFUSE and `umount`
+— and CI builds and tests it natively on Intel and Apple Silicon, but the external `mcpfs`
+backend cannot be built against macFUSE yet (`fuser 0.16` without the `libfuse` feature panics
+on non-Linux targets). macOS archives are therefore not published.
 `rorch doctor` reports platform-specific prerequisites.
 
 
@@ -167,8 +171,9 @@ servers = ["rust-anything", "context7"]        # optional default --only
 ```
 
 Requirements: on Linux, `/dev/fuse`, `fusermount3` and `mcpfs-fusefs`; on macOS, macFUSE,
-`umount` and an `mcpfs-fusefs` build compatible with macFUSE (not verified by rorch's current
-CI). Build the binary with
+`umount` and an `mcpfs-fusefs` build compatible with macFUSE — which does not exist yet, so
+`mcpfs` is Linux-only for now. CI runs a macOS job that records the exact backend build failure
+rather than pretending the mount works. Build the binary with
 `cargo build --release` in the mcpfs checkout; rorch looks in `[mcpfs] binary`,
 `~/mcpfs/target/release`, then `PATH`, then `--binary`. `mount` and `umount` take an exclusive
 lock on the state directory, so a
