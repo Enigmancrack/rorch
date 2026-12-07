@@ -3,6 +3,7 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -17,6 +18,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # macOS targets (x86_64-apple-darwin, aarch64-apple-darwin) are
+        # deliberately absent: the external mcpfs backend cannot be built
+        # against macFUSE yet, so a macOS binary would ship unsupported.
         include:
           - target: x86_64-unknown-linux-gnu
             apt: ""
@@ -49,14 +53,27 @@ jobs:
         run: cargo build --release --locked --target ${{ matrix.target }}
       - name: Package
         run: |
+          set -euo pipefail
           NAME=rorch-${{ matrix.target }}
           strip target/${{ matrix.target }}/release/rorch || true
           tar -czf "$NAME.tar.gz" -C target/${{ matrix.target }}/release rorch
           sha256sum "$NAME.tar.gz" > "$NAME.tar.gz.sha256"
-      - name: Verify the binary runs and reports this version
-        if: matrix.target == 'x86_64-unknown-linux-gnu'
+          sha256sum -c "$NAME.tar.gz.sha256"
+          tar -tzf "$NAME.tar.gz" | grep -qx rorch
+      - name: Emulation for the aarch64 binary
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
         run: |
-          got=$(./target/${{ matrix.target }}/release/rorch --version)
+          sudo apt-get update
+          sudo apt-get install -y qemu-user-static
+      - name: Verify the binary runs and reports this version
+        run: |
+          set -euo pipefail
+          BIN=target/${{ matrix.target }}/release/rorch
+          if [ "${{ matrix.target }}" = "aarch64-unknown-linux-gnu" ]; then
+            got=$(qemu-aarch64-static -L /usr/aarch64-linux-gnu "$BIN" --version)
+          else
+            got=$("$BIN" --version)
+          fi
           want="rorch ${GITHUB_REF_NAME#v}"
           echo "built: $got"
           test "$got" = "$want"
@@ -66,3 +83,65 @@ jobs:
             rorch-${{ matrix.target }}.tar.gz
             rorch-${{ matrix.target }}.tar.gz.sha256
           generate_release_notes: false
+
+  # One manifest across every architecture, published next to the per-target
+  # checksums, so a user can verify the whole release with one command.
+  manifest:
+    name: checksum manifest
+    needs: build
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Download the published checksums
+        run: |
+          mkdir -p dist
+          gh release download "$GITHUB_REF_NAME" --dir dist --pattern '*.sha256'
+      - name: Combine them
+        run: |
+          set -euo pipefail
+          cd dist
+          cat ./*.tar.gz.sha256 | sort -k2 > SHA256SUMS
+          cat SHA256SUMS
+          # Fail here rather than publish a manifest that does not cover every
+          # Linux artefact the build job produced.
+          for target in x86_64-unknown-linux-gnu x86_64-unknown-linux-musl aarch64-unknown-linux-gnu; do
+            grep -q "rorch-$target.tar.gz" SHA256SUMS
+          done
+      - name: Publish the manifest
+        run: |
+          gh release upload "$GITHUB_REF_NAME" dist/SHA256SUMS --clobber
+
+  # Re-downloads exactly what a user would get and checks it end to end.
+  verify:
+    name: verify published artefacts
+    needs: manifest
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Download every asset
+        run: |
+          mkdir -p dist
+          gh release download "$GITHUB_REF_NAME" --dir dist --clobber
+          ls -l dist
+      - name: Every per-target checksum matches
+        run: cd dist && sha256sum -c ./*.tar.gz.sha256
+      - name: The combined manifest matches
+        run: cd dist && sha256sum -c SHA256SUMS
+      - name: Every archive holds the binary
+        run: |
+          set -euo pipefail
+          for archive in dist/rorch-*.tar.gz; do
+            tar -tzf "$archive" | grep -qx rorch
+            echo "ok  $archive"
+          done
+      - name: The shipped binary reports the tag version
+        run: |
+          set -euo pipefail
+          want="rorch ${GITHUB_REF_NAME#v}"
+          rm -rf out && mkdir out
+          tar -xzf dist/rorch-x86_64-unknown-linux-gnu.tar.gz -C out
+          got=$(./out/rorch --version)
+          echo "binary: $got"
+          test "$got" = "$want"

@@ -5,14 +5,21 @@ State of the project for whoever (agent or human) continues next. Companion to
 
 ## Current state
 
-- **Version:** 2.4.0 (tag `v2.4.0`), Linux archives for x86_64-gnu, x86_64-musl and
-  aarch64-gnu, each with a sha256.
+- **Version:** 2.4.2 released as a **Linux** release: tag `v2.4.2`, Linux archives for
+  x86_64-gnu, x86_64-musl and aarch64-gnu, each with a sha256 plus a combined `SHA256SUMS`.
+  macOS is not part of this release, see the macOS gate below.
 - **Language:** Rust only, no runtime inside the crate besides a running OpenCode server and
   an OpenAI-compatible brain endpoint.
-- **Code gate:** green — `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
-  `cargo test --all-targets` (76 tests), `cargo check` on Rust 1.89. CI runs that gate, the MSRV
-  job and a FUSE job that builds the `Enigmancrack/mcpfs` fork, mounts the fixture server,
-  invokes a tool and unmounts.
+- **Code gate (Linux, 2026-12-07):** `cargo fmt --check`, `cargo clippy --all-targets -- -D
+  warnings`, `cargo test --all-targets` (86 tests), `rust-anything spec check .` (6/6 cases) and
+  `rustup run 1.89.0 cargo check --all-targets` all pass on the 2.4.2 tree.
+- **macOS gate:** blocked on two independent things. (a) `src/platform.rs` typechecks for
+  `aarch64-apple-darwin` and `x86_64-apple-darwin`, and the CI jobs for `macos-13` (Intel) and
+  `macos-14` (Apple Silicon) are written, but they are gated behind the `ENABLE_MACOS_CI`
+  repository variable because this account cannot use GitHub-hosted macOS runners — a run that
+  ignores the guard is cancelled with `The configuration 'macos-14-arm64-us-default' is not
+  supported` — so no native macOS build has passed anywhere yet. (b) The external `mcpfs`
+  backend cannot be built against macFUSE.
 - **Spec gate:** `rust-anything spec check .` with six approved CLI cases (the `version` and
   `mcpfs_help` snapshots were approved on 2026-12-05).
 - **Coverage of behaviour:** API client (retry, poll, interrupt, export, bounded bodies), full
@@ -27,7 +34,7 @@ State of the project for whoever (agent or human) continues next. Companion to
 ```bash
 cargo test                        # offline
 cargo build --release
-./target/release/rorch --version  # rorch 2.4.0
+./target/release/rorch --version  # rorch 2.4.2
 ./target/release/rorch graph      # no server needed
 ./target/release/rorch explain    # needs a config, no server needed
 ```
@@ -37,8 +44,14 @@ With a live OpenCode server: `rorch doctor --deep`, then one small
 
 ## Known limitations
 
-- Linux-first: SIGPIPE handling, SIGTERM handling and process-group kill are `cfg(unix)`;
-  Windows is untested.
+- Linux is supported and released. macOS is **not** supported and not released: the platform
+  adapters are implemented and native CI runs them, but the `mcpfs` backend cannot be built
+  against macFUSE and no native macOS build has been verified yet. Windows is not supported or
+  tested. Concretely, `mcpfs-fusefs` uses `fuser 0.16` without the `libfuse` feature, and
+  fuser's build script has
+  `#[cfg(all(not(feature = "libfuse"), not(target_os = "linux")))] unimplemented!()`, so on
+  macOS the backend build panics before compiling. Unblocking it requires macFUSE 4 headers plus
+  the `libfuse` feature upstream in `Enigmancrack/mcpfs`; nothing in rorch can fix it.
 - Single machine, single user. The store is SQLite WAL; do not put it on a network share.
 - The in-process `tools` executor is read-only by design: the shell is an allowlist plus a path
   jail, a guardrail against an accidental write, not an isolation boundary. A hostile model
@@ -53,8 +66,10 @@ With a live OpenCode server: `rorch doctor --deep`, then one small
 - Verification is model judgement against acceptance criteria, not a formal prover. It is
   honest about a failed verdict, but a `pass` is only as good as the criteria.
 - No TUI of its own: the UI is the stream and the OpenCode session panel.
-- `mcpfs` mounts are per-user and depend on `/dev/fuse`, `fusermount3` and the external
-  `mcpfs-fusefs` binary. Discovery runs once per mount: a slow server delays the whole catalog,
+- `mcpfs` mounts are per-user and depend on the platform FUSE implementation (`/dev/fuse` and
+  `fusermount3` on Linux, macFUSE on macOS) and a compatible external `mcpfs-fusefs` binary.
+  macOS compatibility of that external binary is not yet verified.
+  Discovery runs once per mount: a slow server delays the whole catalog,
   and a changed server list needs a remount. Several mounts are tracked independently, keyed by
   mount point; `status` exits 1 on a stale one and `--fix` restarts it.
 - Local mcpfs checkout (`~/mcpfs`) carries one patch: `vfs/src/mcp.rs` used
@@ -73,12 +88,21 @@ viewer gave the prototype, and they need no extra process.
 
 ## Open work / next steps
 
-1. **Upstream the mcpfs panic fix.** The local `vfs/src/mcp.rs` patch (missing `directoryRead`
+1. **Unblock macOS.** Three blockers, in order: (a) this account cannot use GitHub-hosted macOS
+   runners, so `ENABLE_MACOS_CI` stays unset and no native macOS build runs — a self-hosted Mac
+   runner or an account with macOS minutes is required; (b) `Enigmancrack/mcpfs` must enable
+   `fuser`'s `libfuse` feature and build against macFUSE 4 (`pkg-config fuse`), otherwise the
+   backend does not compile on macOS at all; (c) only then can a mount be smoke-tested, which
+   needs macFUSE to load its kernel extension. Until all three hold, macOS stays unclaimed and
+   no macOS archive is added to `release.yml`.
+2. **Re-check the release automation on the next tag.** 2.4.2 added a combined `SHA256SUMS`, a
+   checksum re-verification, a qemu run of the aarch64 binary and a re-download of every
+   published asset to `release.yml`; that job only runs on a tag, so its first real execution is
+   the next release.
+3. **Upstream the mcpfs panic fix.** The local `vfs/src/mcp.rs` patch (missing `directoryRead`
    key) is required for servers advertising the skills extension; a fresh clone of openai/mcpfs
    still panics until it lands.
-2. **Windows support.** MSRV (1.89) is covered by a CI job; Windows still needs the SIGPIPE
-   and process-group code paths reviewed, so the support statement remains Linux-first.
-3. **`doctor --fix`.** Repairs now only report; an opt-in repair path (rewrite a clamped config,
+4. **`doctor --fix`.** Repairs now only report; an opt-in repair path (rewrite a clamped config,
    restart a stale mcpfs mount) is the obvious next step.
 
 ## Environment assumptions
