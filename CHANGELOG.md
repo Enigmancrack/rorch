@@ -16,6 +16,8 @@ All notable changes to this project are documented here. The format follows
   sessions show up as a `rorch` agent instead of the unnamed `build` default. The shipped
   default for `coder` stays `explore` (read-only) because the agent has to exist on the target
   machine first.
+- `docs/macos.md`: the macOS state in one place — install, macFUSE, the wing output, the
+  `fuser`/libfuse blocker quoted from its build script, and how to turn on the macOS CI jobs.
 - `[subagent] agent` forces every role onto one agent, and `[subagent] top_level` creates worker
   sessions as top-level sessions instead of children of the caller, so they appear in the session
   list as agents rather than nested under the shell command that started rorch. The API call now
