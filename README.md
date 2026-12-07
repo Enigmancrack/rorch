@@ -52,11 +52,14 @@ sha256sum -c rorch-x86_64-unknown-linux-gnu.tar.gz.sha256
 tar xzf rorch-x86_64-unknown-linux-gnu.tar.gz && install -m755 rorch ~/.local/bin/rorch
 ```
 
-Requirements: Linux (the process-group kill and SIGTERM handling are `cfg(unix)`), Rust `1.89`
+Requirements: Linux, or macOS (support code is in progress and still needs native CI
+verification), Rust `1.89`
 or newer to build, a running OpenCode server (`~/.local/state/opencode/service.json`, or
 `RORCH_API_URL` + `RORCH_API_PASSWORD`) and an OpenAI-compatible brain endpoint for `[llm]
-base_url`. `mcpfs` additionally needs `/dev/fuse`, `fusermount3` and the `mcpfs-fusefs` binary.
-`rorch doctor` checks all of it and exits non-zero when something is missing.
+base_url`. `mcpfs` additionally needs the platform FUSE implementation and a compatible
+`mcpfs-fusefs` binary; Linux uses `/dev/fuse` and `fusermount3`, while macOS uses macFUSE.
+The macOS compatibility of the external `mcpfs-fusefs` backend must be verified separately.
+`rorch doctor` reports platform-specific prerequisites.
 
 
 ## Quick start
@@ -163,9 +166,12 @@ wait = 45
 servers = ["rust-anything", "context7"]        # optional default --only
 ```
 
-Requirements: `/dev/fuse`, `fusermount3`, and the `mcpfs-fusefs` binary (`cargo build --release`
-in the mcpfs checkout; rorch looks in `[mcpfs] binary`, `~/mcpfs/target/release`, then `PATH`,
-then `--binary`). `mount` and `umount` take an exclusive lock on the state directory, so a
+Requirements: on Linux, `/dev/fuse`, `fusermount3` and `mcpfs-fusefs`; on macOS, macFUSE,
+`umount` and an `mcpfs-fusefs` build compatible with macFUSE (not verified by rorch's current
+CI). Build the binary with
+`cargo build --release` in the mcpfs checkout; rorch looks in `[mcpfs] binary`,
+`~/mcpfs/target/release`, then `PATH`, then `--binary`. `mount` and `umount` take an exclusive
+lock on the state directory, so a
 concurrent invocation waits instead of racing the state files. Discovery runs once per mount, a
 slow server delays the whole catalog, and a changed server list needs a remount. Overrides:
 `RORCH_OPENCODE_CONFIG`, `RORCH_MCPFS_HOME`, `RORCH_MCPFS_BIN`.

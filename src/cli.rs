@@ -882,20 +882,48 @@ async fn doctor(deep: bool) -> Result<()> {
     };
     println!("ledger  {} {ledger}", store.display());
 
-    let fuse = std::path::Path::new("/dev/fuse").exists();
-    let fusermount = which("fusermount3").or_else(|| which("fusermount"));
+    let mcpfs_binary = if cfg.mcpfs.binary.trim().is_empty() {
+        "auto".to_string()
+    } else {
+        cfg.mcpfs.binary.clone()
+    };
+    #[cfg(target_os = "linux")]
+    {
+        let fuse = std::path::Path::new("/dev/fuse").exists();
+        let fusermount = which("fusermount3").or_else(|| which("fusermount"));
+        println!(
+            "mcpfs   /dev/fuse {} · fusermount {} · binary {}",
+            if fuse { "ok" } else { "missing" },
+            fusermount
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "missing".into()),
+            mcpfs_binary
+        );
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let macfuse = std::path::Path::new("/Library/Filesystems/macfuse.fs").exists();
+        let umount = which("umount").or_else(|| {
+            std::path::Path::new("/sbin/umount")
+                .exists()
+                .then(|| std::path::PathBuf::from("/sbin/umount"))
+        });
+        println!(
+            "mcpfs   macFUSE {} · umount {} · binary {}",
+            if macfuse { "ok" } else { "missing" },
+            umount
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "missing".into()),
+            mcpfs_binary
+        );
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     println!(
-        "mcpfs   /dev/fuse {} · fusermount {} · binary {}",
-        if fuse { "ok" } else { "missing" },
-        fusermount
-            .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "missing".into()),
-        if cfg.mcpfs.binary.trim().is_empty() {
-            "auto".to_string()
-        } else {
-            cfg.mcpfs.binary.clone()
-        }
+        "mcpfs   unsupported on {} · binary {}",
+        std::env::consts::OS,
+        mcpfs_binary
     );
 
     if deep {
