@@ -5,17 +5,20 @@ State of the project for whoever (agent or human) continues next. Companion to
 
 ## Current state
 
-- **Version:** 2.4.2 prepared on `special-happiness`, **not tagged and not released**: the macOS
-  gate is blocked, so no release was cut. The last published release is 2.4.1 (tag `v2.4.1`),
-  Linux archives for x86_64-gnu, x86_64-musl and aarch64-gnu, each with a sha256.
+- **Version:** 2.4.2 released as a **Linux** release: tag `v2.4.2`, Linux archives for
+  x86_64-gnu, x86_64-musl and aarch64-gnu, each with a sha256 plus a combined `SHA256SUMS`.
+  macOS is not part of this release, see the macOS gate below.
 - **Language:** Rust only, no runtime inside the crate besides a running OpenCode server and
   an OpenAI-compatible brain endpoint.
 - **Code gate (Linux, 2026-12-07):** `cargo fmt --check`, `cargo clippy --all-targets -- -D
   warnings`, `cargo test --all-targets` (86 tests), `rust-anything spec check .` (6/6 cases) and
   `rustup run 1.89.0 cargo check --all-targets` all pass on the 2.4.2 tree.
-- **macOS gate:** blocked, see below. `src/platform.rs` typechecks for both
-  `aarch64-apple-darwin` and `x86_64-apple-darwin`, native CI jobs exist for `macos-13` (Intel)
-  and `macos-14` (Apple Silicon), but no native macOS build has been run yet and the `mcpfs`
+- **macOS gate:** blocked on two independent things. (a) `src/platform.rs` typechecks for
+  `aarch64-apple-darwin` and `x86_64-apple-darwin`, and the CI jobs for `macos-13` (Intel) and
+  `macos-14` (Apple Silicon) are written, but they are gated behind the `ENABLE_MACOS_CI`
+  repository variable because this account cannot use GitHub-hosted macOS runners — a run that
+  ignores the guard is cancelled with `The configuration 'macos-14-arm64-us-default' is not
+  supported` — so no native macOS build has passed anywhere yet. (b) The external `mcpfs`
   backend cannot be built against macFUSE.
 - **Spec gate:** `rust-anything spec check .` with six approved CLI cases (the `version` and
   `mcpfs_help` snapshots were approved on 2026-12-05).
@@ -85,17 +88,17 @@ viewer gave the prototype, and they need no extra process.
 
 ## Open work / next steps
 
-1. **Unblock macOS.** Two independent blockers, in order: (a) `Enigmancrack/mcpfs` must enable
+1. **Unblock macOS.** Three blockers, in order: (a) this account cannot use GitHub-hosted macOS
+   runners, so `ENABLE_MACOS_CI` stays unset and no native macOS build runs — a self-hosted Mac
+   runner or an account with macOS minutes is required; (b) `Enigmancrack/mcpfs` must enable
    `fuser`'s `libfuse` feature and build against macFUSE 4 (`pkg-config fuse`), otherwise the
-   backend does not compile on macOS at all; (b) only then can a mount be smoke-tested, which
-   needs macFUSE to load its kernel extension — impossible on GitHub-hosted runners, so it needs
-   a real Mac or a self-hosted runner. Until both hold, macOS stays unclaimed and no macOS
-   archive is added to `release.yml`.
-2. **Rebuild 2.4.2 for release.** The tree is version 2.4.2 with green Linux gates; cutting the
-   tag is blocked on item 1. Once macOS is either verified or explicitly dropped from the
-   release scope, tag `v2.4.2` and let `release.yml` publish (it now writes a combined
-   `SHA256SUMS`, verifies every checksum, runs the aarch64 binary under qemu and re-verifies the
-   published assets).
+   backend does not compile on macOS at all; (c) only then can a mount be smoke-tested, which
+   needs macFUSE to load its kernel extension. Until all three hold, macOS stays unclaimed and
+   no macOS archive is added to `release.yml`.
+2. **Re-check the release automation on the next tag.** 2.4.2 added a combined `SHA256SUMS`, a
+   checksum re-verification, a qemu run of the aarch64 binary and a re-download of every
+   published asset to `release.yml`; that job only runs on a tag, so its first real execution is
+   the next release.
 3. **Upstream the mcpfs panic fix.** The local `vfs/src/mcp.rs` patch (missing `directoryRead`
    key) is required for servers advertising the skills extension; a fresh clone of openai/mcpfs
    still panics until it lands.

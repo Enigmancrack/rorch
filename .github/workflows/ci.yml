@@ -79,8 +79,16 @@ jobs:
   # machines, so this proves the binary compiles, links and passes its own tests
   # on each architecture. It does not prove the mcpfs mount works: macFUSE needs a
   # kernel extension that hosted runners cannot load (see macos-mcpfs-backend).
+  #
+  # Disabled by default: this repository's account cannot use GitHub-hosted macOS
+  # runners (queued jobs are cancelled with "The configuration
+  # 'macos-14-arm64-us-default' is not supported"). Without the guard, every run
+  # would sit in the queue or report a cancelled check that says nothing about
+  # the code. Set the repository variable ENABLE_MACOS_CI=true once a macOS
+  # runner is available and the job runs unchanged.
   macos:
     name: macos ${{ matrix.name }}
+    if: vars.ENABLE_MACOS_CI == 'true'
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -122,8 +130,11 @@ jobs:
   # reported as a warning that names the exact blocker, because macOS support is
   # not claimed while this is red. Remove the warning only when the upstream
   # dependency gains macFUSE support and the mount test below can run.
+  #
+  # Shares the ENABLE_MACOS_CI guard with the job above for the same reason.
   macos-mcpfs-backend:
     name: macos mcpfs backend ${{ matrix.runner }}
+    if: vars.ENABLE_MACOS_CI == 'true'
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
