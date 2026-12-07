@@ -9,18 +9,20 @@ State of the project for whoever (agent or human) continues next. Companion to
   aarch64-gnu, each with a sha256.
 - **Language:** Rust only, no runtime inside the crate besides a running OpenCode server and
   an OpenAI-compatible brain endpoint.
-- **Code gate:** green — `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
-  `cargo test --all-targets` (76 tests), `cargo check` on Rust 1.89. CI runs that gate, the MSRV
-  job and a FUSE job that builds the `Enigmancrack/mcpfs` fork, mounts the fixture server,
-  invokes a tool and unmounts.
+- **Code gate:** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and
+  `cargo test --all-targets` pass locally on stable (89 tests). The local `rust-anything`
+  spec command was unavailable and the Rust 1.89 toolchain was not installed, so those two
+  checks remain unverified here. CI runs the code gate, the MSRV job and a FUSE job that builds
+  the `Enigmancrack/mcpfs` fork, mounts the fixture server, invokes a tool and unmounts.
 - **Spec gate:** `rust-anything spec check .` with six approved CLI cases (the `version` and
   `mcpfs_help` snapshots were approved on 2026-12-05).
 - **Coverage of behaviour:** API client (retry, poll, interrupt, export, bounded bodies), full
-  pipeline (pass, replan once, invalid plan fallback, brain-outage plan fallback, unverified
-  verdict, `--no-brain` path, bus questions, resume without re-dispatch), brain fallback chain,
-  SQLite store, bus round-trip, migration from an old ledger and refusal of a newer one, tool
-  jail and shell sandbox attacks, config precedence and clamping, CLI surface and exit codes,
-  the `mcpfs` mount lifecycle (state, wrappers, clean errors).
+  pipeline (pass, replan once, planning repair and local fallback, DAG cycle rejection, stalled
+  resume failure, retry of failed runs, safe live-session recovery, worker panic, cancellation,
+  brain outage/unverified verdict, `--no-brain`, bus questions), brain fallback chain, SQLite
+  store (including corrupt acceptance/dependency data), bus round-trip, migration from an old
+  ledger and refusal of a newer one, tool jail and shell sandbox attacks, config precedence and
+  clamping, CLI surface and exit codes, the `mcpfs` mount lifecycle (state, wrappers, clean errors).
 
 ## How to verify a checkout in two minutes
 

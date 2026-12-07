@@ -12,9 +12,58 @@ use rorch::api::Api;
 use rorch::brain::{Brain, DisabledBrain};
 use rorch::bus::Bus;
 use rorch::engine::Engine;
+use rorch::executors::Worker;
+use rorch::model::Task;
 use rorch::store::Store;
 
 use common::{StubBrain, StubWorker};
+
+struct RepairingBrain {
+    calls: std::sync::atomic::AtomicUsize,
+    repaired_plan: String,
+}
+
+#[async_trait]
+impl Brain for RepairingBrain {
+    async fn ask(&self, prompt: &str) -> anyhow::Result<String> {
+        if prompt.contains("planning node") {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            return Ok("not json".into());
+        }
+        if prompt.contains("Validation diagnostic") {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            return Ok(self.repaired_plan.clone());
+        }
+        if prompt.contains("Merge the worker outputs") {
+            return Ok("# deliverable\nrepaired plan result".into());
+        }
+        if prompt.contains("Check the deliverable") {
+            return Ok(json!({"verdict":"pass","issues":[]}).to_string());
+        }
+        anyhow::bail!("unexpected prompt")
+    }
+
+    fn label(&self) -> String {
+        "repairing".into()
+    }
+
+    fn model(&self) -> String {
+        "repairing".into()
+    }
+}
+
+struct PanicWorker;
+
+#[async_trait]
+impl Worker for PanicWorker {
+    async fn run(
+        &self,
+        _task: &rorch::model::Task,
+        _state: &rorch::model::RunState,
+    ) -> rorch::model::TaskResult {
+        panic!("simulated worker panic")
+    }
+}
 
 async fn build(
     cfg: rorch::config::Config,
@@ -156,7 +205,7 @@ async fn failed_verification_replans_once() {
 }
 
 #[tokio::test]
-async fn invalid_plan_falls_back_to_one_researcher() {
+async fn invalid_plan_falls_back_to_one_coder_with_acceptance_criteria() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = common::test_cfg(dir.path());
     let bus = Arc::new(
@@ -165,16 +214,325 @@ async fn invalid_plan_falls_back_to_one_researcher() {
             .unwrap(),
     );
     let brain = Arc::new(StubBrain::new(json!("not a plan"), "pass"));
+    let brain_for_assert = brain.clone();
     let worker = Arc::new(StubWorker::new(None));
-    let engine = build(cfg, brain, worker, bus).await;
+    let (engine, store) = build_with_store(cfg, brain, worker.clone(), bus).await;
 
     let state = engine
-        .run("do it", &[], "run-bad", false)
+        .run("do it", &["the result is tested".into()], "run-bad", false)
         .await
         .expect("run");
     assert_eq!(state.tasks.len(), 1);
-    assert_eq!(state.tasks[0].role, "researcher");
+    assert_eq!(state.tasks[0].role, "coder");
+    assert!(state.tasks[0].brief.contains("do it"));
+    assert!(state.tasks[0].brief.contains("the result is tested"));
+    assert_eq!(brain_for_assert.plan_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(worker.runs.load(Ordering::SeqCst), 1);
     assert_eq!(state.verdict.as_deref(), Some("pass"));
+    let events = store.events("run-bad", 100).await.unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|line| line.contains("invalid plan (") && line.contains("requesting repair")),
+        "invalid plan should be recorded: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|line| line.contains("planning degraded: local plan")),
+        "fallback should be recorded: {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn valid_repair_is_dispatched_without_degrading() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = common::test_cfg(dir.path());
+    let bus = Arc::new(
+        Bus::open("run-repaired", &dir.path().join("bus.sqlite"))
+            .await
+            .unwrap(),
+    );
+    let brain = Arc::new(RepairingBrain {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        repaired_plan: json!({"tasks":[
+            {"id":"t1","role":"coder","brief":"complete task","depends_on":[]}
+        ]})
+        .to_string(),
+    });
+    let brain_for_assert = brain.clone();
+    let worker = Arc::new(StubWorker::new(None));
+    let (engine, store) = build_with_store(cfg, brain, worker.clone(), bus).await;
+
+    let state = engine
+        .run("do it", &["it works".into()], "run-repaired", false)
+        .await
+        .expect("valid repaired plan");
+
+    assert_eq!(brain_for_assert.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(worker.runs.load(Ordering::SeqCst), 1);
+    assert_eq!(state.verdict.as_deref(), Some("pass"));
+    let events = store.events("run-repaired", 100).await.unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|line| line.contains("invalid plan") && line.contains("requesting repair"))
+    );
+    assert!(
+        !events.iter().any(|line| line.contains("planning degraded")),
+        "a successful repair is not a degraded planning outcome: {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn worker_panic_is_persisted_as_a_failed_task_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = common::test_cfg(dir.path());
+    let bus = Arc::new(
+        Bus::open("run-panic", &dir.path().join("bus.sqlite"))
+            .await
+            .unwrap(),
+    );
+    let brain = Arc::new(StubBrain::one_task());
+    let store = Store::in_memory().await.unwrap();
+    let engine = Engine::new(
+        cfg.clone(),
+        store.clone(),
+        bus,
+        Arc::new(Api::new(&cfg).unwrap()),
+        brain,
+        Arc::new(PanicWorker),
+        Arc::new(Mutex::new(HashSet::new())),
+        false,
+    );
+
+    let state = engine
+        .run("do it", &[], "run-panic", false)
+        .await
+        .expect("worker panics are task results, not engine failures");
+    assert_eq!(state.results.len(), 1);
+    assert!(!state.results[0].ok);
+    assert!(state.results[0].output.contains("worker panicked"));
+    let events = store.events("run-panic", 100).await.unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|line| line.contains("worker task panicked"))
+    );
+}
+
+#[tokio::test]
+async fn cancellation_during_worker_execution_marks_the_run_cancelled() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = common::test_cfg(dir.path());
+    let bus = Arc::new(
+        Bus::open("run-cancel", &dir.path().join("bus.sqlite"))
+            .await
+            .unwrap(),
+    );
+    let brain = Arc::new(StubBrain::one_task());
+    let mut worker = StubWorker::new(None);
+    worker.delay = std::time::Duration::from_secs(5);
+    let worker = Arc::new(worker);
+    let (engine, store) = build_with_store(cfg, brain, worker.clone(), bus).await;
+    let cancel = engine.cancel_handle();
+    let running = tokio::spawn(async move { engine.run("do it", &[], "run-cancel", false).await });
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while worker.runs.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("worker should start");
+    cancel.cancel();
+
+    let state = running.await.unwrap().expect("cancelled run");
+    assert_eq!(state.verdict.as_deref(), Some("cancelled"));
+    assert!(state.results.is_empty());
+    let record = store.load_run("run-cancel").await.unwrap().unwrap();
+    assert_eq!(record.phase, "cancelled");
+}
+
+#[tokio::test]
+async fn cyclic_plan_is_repaired_then_degrades_without_stalling() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = common::test_cfg(dir.path());
+    let bus = Arc::new(
+        Bus::open("run-cycle", &dir.path().join("bus.sqlite"))
+            .await
+            .unwrap(),
+    );
+    let cycle = json!({"tasks":[
+        {"id":"t1","role":"coder","brief":"first","depends_on":["t2"]},
+        {"id":"t2","role":"tester","brief":"second","depends_on":["t1"]}
+    ]});
+    let brain = Arc::new(StubBrain::new(cycle, "pass"));
+    let brain_for_assert = brain.clone();
+    let worker = Arc::new(StubWorker::new(None));
+    let (engine, store) = build_with_store(cfg, brain, worker.clone(), bus).await;
+
+    let state = engine
+        .run(
+            "finish safely",
+            &["all work completes".into()],
+            "run-cycle",
+            false,
+        )
+        .await
+        .expect("invalid cyclic plans should use the local fallback");
+
+    assert_eq!(state.tasks.len(), 1);
+    assert_eq!(state.tasks[0].role, "coder");
+    assert!(state.tasks[0].brief.contains("all work completes"));
+    assert_eq!(brain_for_assert.plan_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(worker.runs.load(Ordering::SeqCst), 1);
+    let events = store.events("run-cycle", 100).await.unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|line| line.contains("task dependencies contain a cycle")),
+        "cycle should be diagnosed: {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn resuming_a_stalled_saved_plan_fails_instead_of_synthesizing() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = common::test_cfg(dir.path());
+    let bus = Arc::new(
+        Bus::open("run-stalled", &dir.path().join("bus.sqlite"))
+            .await
+            .unwrap(),
+    );
+    let worker = Arc::new(StubWorker::new(None));
+    let (engine, store) =
+        build_with_store(cfg, Arc::new(StubBrain::one_task()), worker.clone(), bus).await;
+    store
+        .upsert_run("run-stalled", "goal", &["criterion".into()])
+        .await
+        .unwrap();
+    store.set_phase("run-stalled", "dispatch").await.unwrap();
+    let mut first = Task::work("t1", "coder", "first");
+    first.depends_on.push("t2".into());
+    let mut second = Task::work("t2", "tester", "second");
+    second.depends_on.push("t1".into());
+    store
+        .save_tasks("run-stalled", 0, &[first, second])
+        .await
+        .unwrap();
+
+    let error = engine
+        .run("", &[], "run-stalled", true)
+        .await
+        .expect_err("stalled saved work must not be reported as a completed run");
+    assert!(error.to_string().contains("dispatch stalled"));
+    assert_eq!(worker.runs.load(Ordering::SeqCst), 0);
+    let events = store.events("run-stalled", 100).await.unwrap();
+    assert!(
+        !events.iter().any(|line| line.contains("synthesis written")),
+        "a stalled plan must not reach synthesis: {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn resume_retries_a_previously_failed_run_with_pending_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = common::test_cfg(dir.path());
+    let bus = Arc::new(
+        Bus::open("run-retry", &dir.path().join("bus.sqlite"))
+            .await
+            .unwrap(),
+    );
+    let worker = Arc::new(StubWorker::new(None));
+    let (engine, store) =
+        build_with_store(cfg, Arc::new(StubBrain::one_task()), worker.clone(), bus).await;
+    store
+        .upsert_run("run-retry", "goal", &["criterion".into()])
+        .await
+        .unwrap();
+    store.set_phase("run-retry", "failed").await.unwrap();
+    store
+        .set_outcome(
+            "run-retry",
+            None,
+            0,
+            0,
+            Some("previous infrastructure failure"),
+        )
+        .await
+        .unwrap();
+    store
+        .save_tasks(
+            "run-retry",
+            0,
+            &[Task::work("t1", "coder", "complete the work")],
+        )
+        .await
+        .unwrap();
+
+    let state = engine
+        .run("", &[], "run-retry", true)
+        .await
+        .expect("resume should retry an unfinished failed run");
+    assert_eq!(worker.runs.load(Ordering::SeqCst), 1);
+    assert_eq!(state.verdict.as_deref(), Some("pass"));
+}
+
+#[tokio::test]
+async fn resume_does_not_dispatch_when_a_running_session_cannot_be_checked_or_stopped() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = common::test_cfg(dir.path());
+    let bus = Arc::new(
+        Bus::open("run-unknown-session", &dir.path().join("bus.sqlite"))
+            .await
+            .unwrap(),
+    );
+    let worker = Arc::new(StubWorker::new(None));
+    let (engine, store) =
+        build_with_store(cfg, Arc::new(StubBrain::one_task()), worker.clone(), bus).await;
+    store
+        .upsert_run("run-unknown-session", "goal", &["criterion".into()])
+        .await
+        .unwrap();
+    store
+        .set_phase("run-unknown-session", "failed")
+        .await
+        .unwrap();
+    store
+        .save_tasks(
+            "run-unknown-session",
+            0,
+            &[Task::work("t1", "coder", "complete the work")],
+        )
+        .await
+        .unwrap();
+    store
+        .set_task_status(
+            "run-unknown-session",
+            0,
+            "t1",
+            "running",
+            Some("session-that-cannot-be-reached"),
+        )
+        .await
+        .unwrap();
+
+    let error = engine
+        .run("", &[], "run-unknown-session", true)
+        .await
+        .expect_err("unknown live session state must stop resume");
+    assert!(error.to_string().contains("cannot safely resume task"));
+    assert_eq!(worker.runs.load(Ordering::SeqCst), 0);
+    let rows = store.task_rows("run-unknown-session", 0).await.unwrap();
+    assert!(
+        rows.iter().any(|(id, status, session)| {
+            id == "t1"
+                && status == "running"
+                && session.as_deref() == Some("session-that-cannot-be-reached")
+        }),
+        "keep the session checkpoint for a later safe retry: {rows:?}"
+    );
 }
 
 #[tokio::test]

@@ -65,6 +65,72 @@ async fn a_newer_ledger_is_refused() {
 }
 
 #[tokio::test]
+async fn corrupt_acceptance_criteria_fail_to_load_instead_of_disappearing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("runs.sqlite");
+    let store = Store::open(&path).await.unwrap();
+    store
+        .upsert_run("corrupt-acceptance", "goal", &["criterion".into()])
+        .await
+        .unwrap();
+    drop(store);
+
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute(
+            "UPDATE runs SET acceptance = 'not-json' WHERE id = 'corrupt-acceptance'",
+            [],
+        )
+        .unwrap();
+
+    let store = Store::open(&path).await.unwrap();
+    let error = store
+        .load_run("corrupt-acceptance")
+        .await
+        .expect_err("corrupt acceptance must not load as an empty list");
+    assert!(error.to_string().contains("decode acceptance criteria"));
+}
+
+#[tokio::test]
+async fn corrupt_task_dependencies_fail_to_load_instead_of_disappearing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("runs.sqlite");
+    let store = Store::open(&path).await.unwrap();
+    store
+        .upsert_run("corrupt-dependencies", "goal", &["criterion".into()])
+        .await
+        .unwrap();
+    store
+        .save_tasks(
+            "corrupt-dependencies",
+            0,
+            &[Task::work("t1", "coder", "work")],
+        )
+        .await
+        .unwrap();
+    drop(store);
+
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET depends_on = 'not-json' WHERE run_id = 'corrupt-dependencies'",
+            [],
+        )
+        .unwrap();
+
+    let store = Store::open(&path).await.unwrap();
+    let error = store
+        .load_run("corrupt-dependencies")
+        .await
+        .expect_err("corrupt dependencies must not load as an empty list");
+    assert!(
+        error
+            .to_string()
+            .contains("decode dependencies for task t1")
+    );
+}
+
+#[tokio::test]
 async fn store_roundtrip_and_prune() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(&dir.path().join("runs.sqlite")).await.unwrap();
