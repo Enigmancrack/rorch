@@ -375,6 +375,24 @@ async fn run_command(
         thread_id
     };
     let api = Arc::new(Api::new(&cfg)?);
+    // Started from a plain shell there is no parent chat session: without one the workers are
+    // top-level sessions (no sub-agent nesting, nothing for `link_parent` to notify) and a
+    // session-brain has no session to run in. Give the run its own session and parent everything
+    // to it.
+    let mut cfg = cfg;
+    if cfg.parent_session().is_empty() {
+        let title = format!("rorch: run {thread_id}");
+        match api
+            .create_session("", &title, &cfg.agent_for("coder"), None)
+            .await
+        {
+            Ok(session) => {
+                eprintln!("[rorch] run session {session} (started outside a chat session)");
+                cfg.run_parent = session;
+            }
+            Err(err) => eprintln!("[rorch] could not create a run session: {err}"),
+        }
+    }
     let store = Store::open(&config::store_path()).await?;
     let usage_store = store.clone();
     let bus = Arc::new(Bus::open(&thread_id, &config::bus_path()).await?);
