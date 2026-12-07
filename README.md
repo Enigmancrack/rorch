@@ -58,7 +58,8 @@ or newer to build, a running OpenCode server (`~/.local/state/opencode/service.j
 base_url`. `mcpfs` additionally needs the platform FUSE implementation and a compatible
 `mcpfs-fusefs` binary; Linux uses `/dev/fuse` and `fusermount3`.
 
-macOS is **not supported in this release**. The platform code exists — process liveness, mount
+macOS is **not supported in this release** — what works, what is blocked and how to try it
+anyway is in [docs/macos.md](docs/macos.md). The platform code exists — process liveness, mount
 inspection and unmounting work without `/proc`, and `rorch doctor` reports macFUSE and `umount`
 — and CI is ready to build and test it natively on Intel and Apple Silicon, but that job is
 disabled by default: this account cannot use GitHub-hosted macOS runners, and the external

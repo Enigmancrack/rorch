@@ -42,6 +42,18 @@ fn positive_int(raw: &str) -> std::result::Result<u64, String> {
     Ok(value)
 }
 
+/// Same validation as [`positive_int`], but for fields typed `usize` so the
+/// clap definition and access agree on the type.
+fn positive_usize(raw: &str) -> std::result::Result<usize, String> {
+    let value: usize = raw
+        .parse()
+        .map_err(|_| format!("{raw} is not a whole number"))?;
+    if value == 0 {
+        return Err("must be greater than zero".to_string());
+    }
+    Ok(value)
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Plan, fan out to parallel workers, synthesize and verify.
@@ -93,7 +105,7 @@ enum Command {
     Resume { thread_id: String },
     /// List stored runs.
     Status {
-        #[arg(short = 'n', long, default_value_t = 20, value_parser = positive_int)]
+        #[arg(short = 'n', long, default_value_t = 20, value_parser = positive_usize)]
         limit: usize,
     },
     /// Explain the effective configuration in words.
@@ -119,7 +131,7 @@ enum Command {
     /// Print the event log of a run.
     Logs {
         thread_id: String,
-        #[arg(short = 'n', long, default_value_t = 200, value_parser = positive_int)]
+        #[arg(short = 'n', long, default_value_t = 200, value_parser = positive_usize)]
         limit: usize,
     },
     /// Print the timeline of a run: phases, events, tasks and durations.
