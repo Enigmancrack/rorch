@@ -228,9 +228,10 @@ Two options make every session show up as one labelled agent instead of nested w
 
 - `[subagent] agent = "rorch"` overrides the per-role mapping, so planner, researcher, coder,
   reviewer, tester and writer all run as the same agent.
-- `[subagent] top_level` (default `true`) creates them as top-level sessions instead of children
-  of the current chat, which is what puts them in the main session list as agents. Set it to
-  `false` when you want them nested under the run that started them.
+- `[subagent] top_level` (default `false`) creates them as children of the current chat, so they
+  run as parallel sub-agents of the run that started them — visible in the TUI panel and as
+  sub-agent sessions elsewhere, not as separate top-level sessions. Set it to `true` when you
+  want them in the main session list instead.
 
 `install.sh` registers the `rorch` agent from `contrib/opencode/agent-rorch.json` in
 `~/.config/opencode/opencode.json` (idempotent, keeps a `.bak-rorch` copy), so a fresh install
