@@ -18,6 +18,9 @@ State of the project for whoever (agent or human) continues next. Companion to
   warnings`, `cargo test --all-targets` (99 tests), `rust-anything spec check .` (6/6 cases) and
   `rustup run 1.89.0 cargo check --all-targets` all pass on the 2.4.4 tree plus the planning and
   run-recovery hardening.
+- **Subagent cards:** `[subagent] link_parent` (default `true`) posts a `<background-result
+  kind="subagent" … state="running">` synthetic card into the parent session after
+  `create_session`, `resume: false` so no model call is paid; a 404/older server only warns.
 - **Child session labels:** `[subagent] title_template` defaults to `rorch: {role} · {short} ·
   {run}`, so orchestrator work is distinguishable from a plain shell in the OpenCode session
   list. The role stays the session's agent; only the title carries the `rorch:` marker.
