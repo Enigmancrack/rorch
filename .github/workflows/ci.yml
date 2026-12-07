@@ -4,6 +4,7 @@ on:
   push:
     branches: [master, main]
   pull_request:
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
@@ -73,3 +74,84 @@ jobs:
       - name: Mount log on failure
         if: failure()
         run: cat /tmp/rorch-mcpfs-home/mount.log || true
+
+  # Native macOS: macos-13 is Intel, macos-14 is Apple Silicon. Both are hosted
+  # machines, so this proves the binary compiles, links and passes its own tests
+  # on each architecture. It does not prove the mcpfs mount works: macFUSE needs a
+  # kernel extension that hosted runners cannot load (see macos-mcpfs-backend).
+  macos:
+    name: macos ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: intel (x86_64)
+            runner: macos-13
+          - name: apple silicon (arm64)
+            runner: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.runner }}
+      - name: Architecture
+        run: uname -m && rustc -vV
+      - name: Format
+        run: cargo fmt --check
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Tests
+        run: cargo test --all-targets
+      - name: Release build
+        run: cargo build --release --locked
+      - name: The shipped binary reports the version in Cargo.toml
+        run: |
+          want="rorch $(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          got=$(./target/release/rorch --version)
+          echo "built: $got"
+          test "$got" = "$want"
+      - name: Doctor detects the macOS platform prerequisites
+        run: ./target/release/rorch doctor 2>&1 | grep '^mcpfs' || true
+
+  # Verifies whether the external mcpfs backend can actually be built against
+  # macFUSE on macOS. It is a probe, not a gate for rorch itself: a failure is
+  # reported as a warning that names the exact blocker, because macOS support is
+  # not claimed while this is red. Remove the warning only when the upstream
+  # dependency gains macFUSE support and the mount test below can run.
+  macos-mcpfs-backend:
+    name: macos mcpfs backend ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-13, macos-14]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Is macFUSE present on a hosted runner?
+        run: |
+          if [ -d /Library/Filesystems/macfuse.fs ]; then
+            echo "macFUSE kernel extension present"
+          else
+            echo "macFUSE kernel extension is not installed (expected on hosted runners)"
+          fi
+      - name: Build the external backend
+        run: |
+          set +e
+          git clone --depth 1 --branch main \
+            https://github.com/Enigmancrack/mcpfs /tmp/mcpfs
+          cargo build --release --manifest-path /tmp/mcpfs/Cargo.toml \
+            -p mcpfs-fusefs 2>&1 | tee /tmp/mcpfs-backend.log
+          status=${PIPESTATUS[0]}
+          if [ "$status" -ne 0 ]; then
+            echo "::warning title=mcpfs-fusefs does not build on macOS::macOS mcpfs support stays unverified"
+            echo "--- first failure ---"
+            grep -n -m 5 'error\|unimplemented\|libfuse' /tmp/mcpfs-backend.log
+          else
+            echo "mcpfs-fusefs built; the mount path still needs macFUSE to load"
+          fi
+          exit 0

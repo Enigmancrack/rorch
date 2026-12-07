@@ -4,18 +4,42 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [2.4.2] — 2026-12-07
+
+Linux release line. macOS support is **not** claimed in this version: the adapters compile and
+are covered by native CI, but the external `mcpfs` backend cannot be built against macFUSE yet,
+so no macOS archive is published and no macOS claim is made. See *Known limitations*.
 
 ### Added
-- Platform-aware process liveness, mount inspection and unmounting for macOS alongside Linux;
-  `doctor` now reports macFUSE and `umount` availability on macOS.
+- Native macOS CI on `macos-13` (Intel) and `macos-14` (Apple Silicon): format, clippy, the full
+  test suite, a `--release` build and a `--version` check of the built binary on both
+  architectures.
+- A non-gating macOS job that records whether the external `mcpfs` backend builds against
+  macFUSE, so the blocker stays visible in CI instead of being assumed away.
+- Platform-aware process liveness, mount-table inspection and unmounting in `src/platform.rs`,
+  so `/proc` is no longer required; `rorch doctor` reports macFUSE and `umount` on macOS.
+- The release workflow publishes a combined `SHA256SUMS` next to the per-target checksums,
+  verifies each checksum it writes, executes the aarch64 binary under qemu to check its
+  `--version`, then re-downloads every published asset and verifies it.
 
 ### Fixed
+- The macOS process-inspection branch did not compile (`&mut Command` passed where `Command`
+  was expected), so a native macOS build would have failed. Verified by typechecking
+  `src/platform.rs` against `aarch64-apple-darwin` and `x86_64-apple-darwin`.
+- `mcpfs mount`/`umount` printed a Linux-only `fusermount3` hint on macOS; the hint now follows
+  the platform.
 - API retry attempts and session polling now share one overall deadline instead of extending
   the configured timeout with retries or a slow status request.
 - Resume records session-export failures as failed task results instead of silently replacing
   the missing output with an empty result.
 - Final run-state and event persistence errors are logged rather than silently discarded.
+
+### Known limitations
+- macOS is untested for the `mcpfs` mount path and unsupported as a release target.
+  `mcpfs-fusefs` depends on `fuser 0.16` without the `libfuse` feature, and that build script
+  calls `unimplemented!("Building without libfuse is only supported on Linux")` on any
+  non-Linux target. Enabling `libfuse` requires macFUSE 4 headers and a `pkg-config` probe
+  upstream, not a change in rorch.
 
 ## [2.4.1] — 2026-12-06
 

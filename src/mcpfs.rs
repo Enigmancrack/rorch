@@ -504,11 +504,7 @@ fn detach(mountpoint: &Path) -> Result<()> {
         } else {
             format!(": {last_error}")
         },
-        if cfg!(target_os = "macos") {
-            format!("umount -f {}", mountpoint.display())
-        } else {
-            format!("fusermount3 -uz -- {}", mountpoint.display())
-        }
+        crate::platform::unmount_hint(mountpoint)
     )
 }
 
@@ -614,9 +610,9 @@ pub fn mount(opts: MountOptions) -> Result<()> {
 
     if is_mounted(&mountpoint)? {
         bail!(
-            "{} is already a mount point not managed by rorch; unmount it with `fusermount3 -uz -- {}`",
+            "{} is already a mount point not managed by rorch; unmount it with `{}`",
             mountpoint.display(),
-            mountpoint.display()
+            crate::platform::unmount_hint(&mountpoint)
         );
     }
     fs::create_dir_all(&mountpoint).with_context(|| format!("create {}", mountpoint.display()))?;
