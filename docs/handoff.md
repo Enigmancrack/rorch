@@ -5,14 +5,13 @@ State of the project for whoever (agent or human) continues next. Companion to
 
 ## Current state
 
-- **Version:** 2.4.0 (tag `v2.4.0`), Linux archives for x86_64-gnu, x86_64-musl and
+- **Version:** 2.4.1 (tag `v2.4.1`), Linux archives for x86_64-gnu, x86_64-musl and
   aarch64-gnu, each with a sha256.
 - **Language:** Rust only, no runtime inside the crate besides a running OpenCode server and
   an OpenAI-compatible brain endpoint.
-- **Code gate:** green — `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
-  `cargo test --all-targets` (76 tests), `cargo check` on Rust 1.89. CI runs that gate, the MSRV
-  job and a FUSE job that builds the `Enigmancrack/mcpfs` fork, mounts the fixture server,
-  invokes a tool and unmounts.
+- **Code gate:** the last published release passed its gates. The current Linux checkout is
+  being hardened; the macOS paths are implemented but still need native CI and mcpfs backend
+  verification before they can be called supported.
 - **Spec gate:** `rust-anything spec check .` with six approved CLI cases (the `version` and
   `mcpfs_help` snapshots were approved on 2026-12-05).
 - **Coverage of behaviour:** API client (retry, poll, interrupt, export, bounded bodies), full
@@ -27,7 +26,7 @@ State of the project for whoever (agent or human) continues next. Companion to
 ```bash
 cargo test                        # offline
 cargo build --release
-./target/release/rorch --version  # rorch 2.4.0
+./target/release/rorch --version  # rorch 2.4.1
 ./target/release/rorch graph      # no server needed
 ./target/release/rorch explain    # needs a config, no server needed
 ```
@@ -37,8 +36,8 @@ With a live OpenCode server: `rorch doctor --deep`, then one small
 
 ## Known limitations
 
-- Linux-first: SIGPIPE handling, SIGTERM handling and process-group kill are `cfg(unix)`;
-  Windows is untested.
+- Linux is supported. macOS adaptations are in progress and are not yet validated by native CI.
+  Windows is not supported or tested.
 - Single machine, single user. The store is SQLite WAL; do not put it on a network share.
 - The in-process `tools` executor is read-only by design: the shell is an allowlist plus a path
   jail, a guardrail against an accidental write, not an isolation boundary. A hostile model
@@ -53,8 +52,10 @@ With a live OpenCode server: `rorch doctor --deep`, then one small
 - Verification is model judgement against acceptance criteria, not a formal prover. It is
   honest about a failed verdict, but a `pass` is only as good as the criteria.
 - No TUI of its own: the UI is the stream and the OpenCode session panel.
-- `mcpfs` mounts are per-user and depend on `/dev/fuse`, `fusermount3` and the external
-  `mcpfs-fusefs` binary. Discovery runs once per mount: a slow server delays the whole catalog,
+- `mcpfs` mounts are per-user and depend on the platform FUSE implementation (`/dev/fuse` and
+  `fusermount3` on Linux, macFUSE on macOS) and a compatible external `mcpfs-fusefs` binary.
+  macOS compatibility of that external binary is not yet verified.
+  Discovery runs once per mount: a slow server delays the whole catalog,
   and a changed server list needs a remount. Several mounts are tracked independently, keyed by
   mount point; `status` exits 1 on a stale one and `--fix` restarts it.
 - Local mcpfs checkout (`~/mcpfs`) carries one patch: `vfs/src/mcp.rs` used
@@ -73,11 +74,11 @@ viewer gave the prototype, and they need no extra process.
 
 ## Open work / next steps
 
-1. **Upstream the mcpfs panic fix.** The local `vfs/src/mcp.rs` patch (missing `directoryRead`
+1. **Validate macOS support.** Add native macOS CI and verify the external mcpfs backend with
+   macFUSE before claiming full macOS support or publishing a release.
+2. **Upstream the mcpfs panic fix.** The local `vfs/src/mcp.rs` patch (missing `directoryRead`
    key) is required for servers advertising the skills extension; a fresh clone of openai/mcpfs
    still panics until it lands.
-2. **Windows support.** MSRV (1.89) is covered by a CI job; Windows still needs the SIGPIPE
-   and process-group code paths reviewed, so the support statement remains Linux-first.
 3. **`doctor --fix`.** Repairs now only report; an opt-in repair path (rewrite a clamped config,
    restart a stale mcpfs mount) is the obvious next step.
 

@@ -4,6 +4,19 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- Platform-aware process liveness, mount inspection and unmounting for macOS alongside Linux;
+  `doctor` now reports macFUSE and `umount` availability on macOS.
+
+### Fixed
+- API retry attempts and session polling now share one overall deadline instead of extending
+  the configured timeout with retries or a slow status request.
+- Resume records session-export failures as failed task results instead of silently replacing
+  the missing output with an empty result.
+- Final run-state and event persistence errors are logged rather than silently discarded.
+
 ## [2.4.1] — 2026-12-06
 
 Two defects the 2.4.0 CI run exposed, both shipped in the same release line.
