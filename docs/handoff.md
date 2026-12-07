@@ -5,7 +5,7 @@ State of the project for whoever (agent or human) continues next. Companion to
 
 ## Current state
 
-- **Version:** 2.4.4 released as a **Linux** release: tag `v2.4.4`, Linux archives for
+- **Version:** 2.5.0 released as a **Linux** release: tag `v2.5.0`, Linux archives for
   x86_64-gnu, x86_64-musl and aarch64-gnu, each with a sha256 plus a combined `SHA256SUMS`.
   The same program shipped as `v2.4.2` and `v2.4.3`, but those tags published only the two
   x86_64 archives: their aarch64 job died on the release runner's emulator (first a virtual
@@ -16,7 +16,7 @@ State of the project for whoever (agent or human) continues next. Companion to
   an OpenAI-compatible brain endpoint.
 - **Code gate (Linux, 2026-12-07):** `cargo fmt --check`, `cargo clippy --all-targets -- -D
   warnings`, `cargo test --all-targets` (99 tests), `rust-anything spec check .` (6/6 cases) and
-  `rustup run 1.89.0 cargo check --all-targets` all pass on the 2.4.4 tree plus the planning and
+  `rustup run 1.89.0 cargo check --all-targets` all pass on the 2.5.0 tree plus the planning and
   run-recovery hardening.
 - **Subagent cards:** `[subagent] link_parent` (default `true`) posts a `<background-result
   kind="subagent" … state="running">` synthetic card into the parent session after
@@ -24,6 +24,12 @@ State of the project for whoever (agent or human) continues next. Companion to
 - **Child session labels:** `[subagent] title_template` defaults to `rorch: {role} · {short} ·
   {run}`, so orchestrator work is distinguishable from a plain shell in the OpenCode session
   list. The role stays the session's agent; only the title carries the `rorch:` marker.
+- **Sub-agent cards:** `[subagent] link_parent` (default `true`) posts a `subagent` card into the
+  parent session for every worker via `POST /api/session/{parent}/synthetic`, so the TUI nests the
+  worker under the run. Best effort: an older server logs a warning and the run continues.
+- **Runs from a plain shell:** when neither `PARENT_SESSION` nor `OPENCODE_SESSION_ID` is set,
+  `run_command` creates its own `rorch: run <id>` session and uses it as the parent, so workers are
+  still sub-agents and `via = "session"` still has a session model to run on.
 - **Platform wing:** `crate::platform::activate_wing()` switches itself on for the running OS and
   `rorch doctor` prints `wing <os> ready|partial · …` (`/dev/fuse` + `fusermount` on Linux,
   macFUSE + `umount` on macOS; `partial` names the missing piece). It never claims support the
@@ -50,7 +56,7 @@ State of the project for whoever (agent or human) continues next. Companion to
 ```bash
 cargo test                        # offline
 cargo build --release
-./target/release/rorch --version  # rorch 2.4.4
+./target/release/rorch --version  # rorch 2.5.0
 ./target/release/rorch graph      # no server needed
 ./target/release/rorch explain    # needs a config, no server needed
 ```
