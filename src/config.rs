@@ -189,9 +189,9 @@ impl Default for Config {
             auto_approve: true,
             role_agents: default_role_agents(),
             override_agent: String::new(),
-            // Top-level by default: child sessions nested under the caller read as shell work
-            // in the OpenCode session list, and an agent-labelled top-level session does not.
-            top_level: true,
+            // Children by default: workers are parallel sub-agents of the run that started them,
+            // which is how the TUI panel and the mobile app present sub-agents.
+            top_level: false,
             title_template: "rorch: {role} · {short} · {run}".into(),
             api_url: String::new(),
             api_password: String::new(),
