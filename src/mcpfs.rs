@@ -410,28 +410,12 @@ fn build_args(base: &Path, mountpoint: &Path, servers: &[ServerSpec]) -> Result<
 }
 
 /// True only for the exact process rorch started; a recycled pid is not ours.
-fn pid_owned(state: &State) -> bool {
-    let Ok(raw) = fs::read(format!("/proc/{}/cmdline", state.pid)) else {
-        return false;
-    };
-    let argv0 = raw.split(|byte| *byte == 0).next().unwrap_or_default();
-    let argv0 = String::from_utf8_lossy(argv0);
-    argv0 == state.binary
-        || Path::new(argv0.as_ref())
-            .file_name()
-            .is_some_and(|name| name.to_string_lossy() == BINARY_NAME)
+fn pid_owned(state: &State) -> Result<bool> {
+    crate::platform::process_matches(state.pid, &state.binary)
 }
 
-fn is_mounted(mountpoint: &Path) -> bool {
-    let target = mountpoint.to_string_lossy();
-    let Ok(info) = fs::read_to_string("/proc/self/mountinfo") else {
-        return false;
-    };
-    info.lines().any(|line| {
-        line.split_whitespace()
-            .nth(4)
-            .is_some_and(|field| field == target)
-    })
+fn is_mounted(mountpoint: &Path) -> Result<bool> {
+    crate::platform::mount_present(mountpoint)
 }
 
 fn catalog_ready(mountpoint: &Path) -> bool {
@@ -454,69 +438,92 @@ fn log_tail(path: &Path, lines: usize) -> String {
     tail.into_iter().rev().collect::<Vec<_>>().join("\n")
 }
 
-fn run_fusermount(mountpoint: &Path, lazy: bool) -> Result<Output> {
-    let tool = find_on_path("fusermount3")
-        .or_else(|| find_on_path("fusermount"))
-        .context("fusermount3/fusermount not found; unmount by hand")?;
-    let mut command = Command::new(tool);
-    command.arg("-u");
-    if lazy {
-        command.arg("-z");
+fn run_unmount(mountpoint: &Path, force: bool) -> Result<Output> {
+    #[cfg(target_os = "linux")]
+    {
+        let tool = find_on_path("fusermount3")
+            .or_else(|| find_on_path("fusermount"))
+            .context("fusermount3/fusermount not found; unmount by hand")?;
+        let mut command = Command::new(tool);
+        command.arg("-u");
+        if force {
+            command.arg("-z");
+        }
+        command.arg("--").arg(mountpoint);
+        crate::platform::run_bounded(command, "run fusermount", Duration::from_secs(10))
     }
-    command
-        .arg("--")
-        .arg(mountpoint)
-        .output()
-        .context("run fusermount")
+
+    #[cfg(target_os = "macos")]
+    {
+        let tool = find_on_path("umount")
+            .or_else(|| {
+                Path::new("/sbin/umount")
+                    .exists()
+                    .then(|| PathBuf::from("/sbin/umount"))
+            })
+            .context("umount not found; install macFUSE and unmount by hand")?;
+        let mut command = Command::new(tool);
+        if force {
+            command.arg("-f");
+        }
+        command.arg(mountpoint);
+        crate::platform::run_bounded(command, "run umount", Duration::from_secs(10))
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (mountpoint, force);
+        bail!("mcpfs unmount is unsupported on {}", std::env::consts::OS)
+    }
 }
 
 /// Unmount, falling back to a lazy unmount for a mount whose daemon died.
 fn detach(mountpoint: &Path) -> Result<()> {
-    if !is_mounted(mountpoint) {
+    if !is_mounted(mountpoint)? {
         return Ok(());
     }
     let mut last_error = String::new();
-    for lazy in [false, true] {
-        let out = run_fusermount(mountpoint, lazy)?;
+    for force in [false, true] {
+        let out = run_unmount(mountpoint, force)?;
         if !out.status.success() {
             last_error = String::from_utf8_lossy(&out.stderr).trim().to_string();
         }
         let deadline = crate::deadline::std_at(Duration::from_secs(3));
-        while is_mounted(mountpoint) && Instant::now() < deadline {
+        while is_mounted(mountpoint)? && Instant::now() < deadline {
             sleep(POLL);
         }
-        if !is_mounted(mountpoint) {
+        if !is_mounted(mountpoint)? {
             return Ok(());
         }
     }
     bail!(
-        "{} is still mounted{}; unmount by hand (`fusermount3 -uz -- {}`)",
+        "{} is still mounted{}; unmount by hand ({})",
         mountpoint.display(),
         if last_error.is_empty() {
             String::new()
         } else {
             format!(": {last_error}")
         },
-        mountpoint.display()
+        crate::platform::unmount_hint(mountpoint)
     )
 }
 
 fn terminate(pid: u32) -> Result<()> {
-    if !Path::new(&format!("/proc/{pid}")).exists() {
+    if !crate::platform::process_alive(i64::from(pid)) {
         return Ok(());
     }
-    ensure!(signal("TERM", pid), "kill -TERM {pid} failed");
+    ensure!(signal(libc::SIGTERM, pid), "kill -TERM {pid} failed");
     let deadline = crate::deadline::std_at(Duration::from_secs(8));
     while Instant::now() < deadline {
-        if !Path::new(&format!("/proc/{pid}")).exists() {
+        if !crate::platform::process_alive(i64::from(pid)) {
             return Ok(());
         }
         sleep(POLL);
     }
-    let _ = signal("KILL", pid);
+    let _ = signal(libc::SIGKILL, pid);
     sleep(Duration::from_millis(300));
     ensure!(
-        !Path::new(&format!("/proc/{pid}")).exists(),
+        !crate::platform::process_alive(i64::from(pid)),
         "process {pid} survived SIGKILL"
     );
     Ok(())
@@ -525,23 +532,12 @@ fn terminate(pid: u32) -> Result<()> {
 /// Signal both the direct child and its process group, so MCP servers that
 /// mcpfs spawned do not outlive the mount. Mounts started before the group
 /// change have no dedicated group; the direct signal still reaches them.
-fn signal(sig: &str, pid: u32) -> bool {
-    let direct = Command::new("kill")
-        .arg(format!("-{sig}"))
-        .arg("--")
-        .arg(pid.to_string())
-        .status();
-    let group = Command::new("kill")
-        .arg(format!("-{sig}"))
-        .arg("--")
-        .arg(format!("-{pid}"))
-        .status();
-    matches!(direct, Ok(status) if status.success())
-        || matches!(group, Ok(status) if status.success())
+fn signal(sig: i32, pid: u32) -> bool {
+    crate::platform::signal_process_group(pid, sig)
 }
 
 fn clear_stale(key: &str, state: &State) -> Result<()> {
-    if pid_owned(state) {
+    if pid_owned(state)? {
         terminate(state.pid)?;
     }
     detach(Path::new(&state.mountpoint))?;
@@ -550,8 +546,8 @@ fn clear_stale(key: &str, state: &State) -> Result<()> {
     Ok(())
 }
 
-fn mount_is_live(state: &State) -> bool {
-    pid_owned(state) && is_mounted(Path::new(&state.mountpoint))
+fn mount_is_live(state: &State) -> Result<bool> {
+    Ok(pid_owned(state)? && is_mounted(Path::new(&state.mountpoint))?)
 }
 
 fn resolve_mountpoint(path: PathBuf) -> Result<PathBuf> {
@@ -593,7 +589,7 @@ pub fn mount(opts: MountOptions) -> Result<()> {
     let key = state_key(&mountpoint);
 
     if let Some(state) = read_state(&key)? {
-        if mount_is_live(&state) {
+        if mount_is_live(&state)? {
             if opts.ensure {
                 println!(
                     "already mounted at {} (pid {})",
@@ -612,11 +608,11 @@ pub fn mount(opts: MountOptions) -> Result<()> {
         clear_stale(&key, &state)?;
     }
 
-    if is_mounted(&mountpoint) {
+    if is_mounted(&mountpoint)? {
         bail!(
-            "{} is already a mount point not managed by rorch; unmount it with `fusermount3 -uz -- {}`",
+            "{} is already a mount point not managed by rorch; unmount it with `{}`",
             mountpoint.display(),
-            mountpoint.display()
+            crate::platform::unmount_hint(&mountpoint)
         );
     }
     fs::create_dir_all(&mountpoint).with_context(|| format!("create {}", mountpoint.display()))?;
@@ -679,7 +675,7 @@ pub fn mount(opts: MountOptions) -> Result<()> {
         while Instant::now() < deadline && exited.is_none() {
             match child.try_wait().context("poll mcpfs")? {
                 Some(status) => exited = Some(status),
-                None if is_mounted(&mountpoint) && catalog_ready(&mountpoint) => break,
+                None if is_mounted(&mountpoint)? && catalog_ready(&mountpoint) => break,
                 None => sleep(POLL),
             }
         }
@@ -692,7 +688,7 @@ pub fn mount(opts: MountOptions) -> Result<()> {
                 log_path.display()
             );
         }
-        if !is_mounted(&mountpoint) || !catalog_ready(&mountpoint) {
+        if !is_mounted(&mountpoint)? || !catalog_ready(&mountpoint) {
             println!(
                 "mount started (pid {}) at {}",
                 state.pid,
@@ -738,8 +734,8 @@ pub fn status(json_out: bool, fix: bool) -> Result<()> {
     let mut mounts = Vec::new();
     let mut stale = Vec::new();
     for (_, state) in &states {
-        let alive = pid_owned(state);
-        let mounted = is_mounted(Path::new(&state.mountpoint));
+        let alive = pid_owned(state)?;
+        let mounted = is_mounted(Path::new(&state.mountpoint))?;
         let live = alive && mounted;
         let tools = if mounted {
             tool_count(Path::new(&state.mountpoint))
@@ -799,7 +795,7 @@ fn status_fix(json_out: bool) -> Result<()> {
     let states = read_states()?;
     let mut restarted = 0;
     for (_, state) in states {
-        if mount_is_live(&state) {
+        if mount_is_live(&state)? {
             continue;
         }
         eprintln!("mcpfs: restarting {}", state.mountpoint);
@@ -847,7 +843,7 @@ pub fn umount(mountpoint: Option<PathBuf>, all: bool) -> Result<()> {
 
 fn stop(key: &str, state: &State) -> Result<()> {
     let mountpoint = Path::new(&state.mountpoint);
-    if pid_owned(state) {
+    if pid_owned(state)? {
         terminate(state.pid)?;
     }
     detach(mountpoint)?;
@@ -937,6 +933,6 @@ mod tests {
             log: String::new(),
             wait: 1,
         };
-        assert!(!pid_owned(&state));
+        assert!(!pid_owned(&state).unwrap());
     }
 }

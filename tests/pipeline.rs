@@ -594,6 +594,70 @@ async fn resume_of_finished_run_does_not_rerun_workers() {
 }
 
 #[tokio::test]
+async fn resume_records_session_export_failure_instead_of_silent_empty_output() {
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/api/session/ses_resume"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!({
+            "data": {"id": "ses_resume", "outcome": "succeeded", "time": {}}
+        })))
+        .mount(&server)
+        .await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path(
+            "/api/experimental/session/ses_resume/export",
+        ))
+        .respond_with(wiremock::ResponseTemplate::new(500).set_body_string("export unavailable"))
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = common::test_cfg(dir.path());
+    cfg.api_url = server.uri();
+    let bus = Arc::new(
+        Bus::open("run-resume-export", &dir.path().join("bus.sqlite"))
+            .await
+            .unwrap(),
+    );
+    let worker = Arc::new(StubWorker::new(None));
+    let (engine, store) =
+        build_with_store(cfg, Arc::new(StubBrain::one_task()), worker.clone(), bus).await;
+    store
+        .upsert_run("run-resume-export", "g", &[])
+        .await
+        .unwrap();
+    store
+        .save_tasks(
+            "run-resume-export",
+            0,
+            &[Task::work("t1", "researcher", "find facts")],
+        )
+        .await
+        .unwrap();
+    store
+        .set_task_status("run-resume-export", 0, "t1", "running", Some("ses_resume"))
+        .await
+        .unwrap();
+
+    let state = engine
+        .run("", &[], "run-resume-export", true)
+        .await
+        .expect("resume should record export failure as a task result");
+
+    let result = state
+        .results
+        .iter()
+        .find(|result| result.task_id == "t1")
+        .unwrap();
+    assert!(!result.ok);
+    assert!(result.output.contains("session export failed"));
+    assert!(result.output.contains("HTTP 500"));
+    assert_eq!(worker.runs.load(Ordering::SeqCst), 0);
+    let tasks = store.task_state("run-resume-export").await.unwrap();
+    assert_eq!(tasks[0].status, "failed");
+}
+
+#[tokio::test]
 async fn brain_outage_degrades_planning_instead_of_aborting() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = common::test_cfg(dir.path());

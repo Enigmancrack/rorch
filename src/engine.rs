@@ -953,9 +953,25 @@ impl Engine {
                     _ = self.cancel.cancelled() => bail!("cancelled"),
                     result = self.api.export_text(&session) => result,
                 };
-                let (text, tokens, cost) = export_result.map_err(|err| {
-                    anyhow!("could not export resumed task {id} session {session}: {err}")
-                })?;
+                let (text, tokens, cost) = match export_result {
+                    Ok(export) => export,
+                    Err(err) => {
+                        let result = TaskResult {
+                            task_id: id.clone(),
+                            role,
+                            output: format!("session export failed ({session}): {err}"),
+                            ok: false,
+                            round,
+                            session_id: Some(session.clone()),
+                            ..Default::default()
+                        };
+                        self.store.save_result(&state.run_id, &result).await?;
+                        self.store
+                            .set_task_status(&state.run_id, round, &id, "failed", Some(&session))
+                            .await?;
+                        continue;
+                    }
+                };
                 let result = TaskResult {
                     task_id: id.clone(),
                     role,
@@ -989,6 +1005,7 @@ impl Engine {
         let sessions: Vec<String> = self.live.lock().await.iter().cloned().collect();
         for session in sessions {
             if let Err(err) = self.api.interrupt(&session).await {
+                tracing::error!(%session, %err, "could not interrupt live session");
                 self.event(
                     run,
                     "cancel",
@@ -1008,8 +1025,10 @@ impl Engine {
     }
 
     async fn finalize(&self, state: &RunState, phase: &str, error: Option<&str>) {
-        let _ = self.store.set_phase(&state.run_id, phase).await;
-        let _ = self
+        if let Err(err) = self.store.set_phase(&state.run_id, phase).await {
+            tracing::error!(run = %state.run_id, %err, "could not persist final run phase");
+        }
+        if let Err(err) = self
             .store
             .set_outcome(
                 &state.run_id,
@@ -1018,11 +1037,17 @@ impl Engine {
                 state.consults,
                 error,
             )
-            .await;
-        let _ = self
+            .await
+        {
+            tracing::error!(run = %state.run_id, %err, "could not persist final run outcome");
+        }
+        if let Err(err) = self
             .store
             .add_event(&state.run_id, phase, "info", None, "run finished", error)
-            .await;
+            .await
+        {
+            tracing::error!(run = %state.run_id, %err, "could not persist run completion event");
+        }
         if self.stream {
             let color = if error.is_some() {
                 format!("{}", phase.red())
@@ -1049,10 +1074,13 @@ impl Engine {
         message: &str,
         data: Option<&str>,
     ) {
-        let _ = self
+        if let Err(err) = self
             .store
             .add_event(run, phase, level, task, message, data)
-            .await;
+            .await
+        {
+            tracing::warn!(%run, %phase, %err, "could not persist run event");
+        }
     }
 
     /// Print a heartbeat every 10 s while a long brain call is in flight, so the
