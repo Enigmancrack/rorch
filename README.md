@@ -60,9 +60,10 @@ base_url`. `mcpfs` additionally needs the platform FUSE implementation and a com
 
 macOS is **not supported in this release**. The platform code exists — process liveness, mount
 inspection and unmounting work without `/proc`, and `rorch doctor` reports macFUSE and `umount`
-— and CI builds and tests it natively on Intel and Apple Silicon, but the external `mcpfs`
-backend cannot be built against macFUSE yet (`fuser 0.16` without the `libfuse` feature panics
-on non-Linux targets). macOS archives are therefore not published.
+— and CI is ready to build and test it natively on Intel and Apple Silicon, but that job is
+disabled by default: this account cannot use GitHub-hosted macOS runners, and the external
+`mcpfs` backend cannot be built against macFUSE anyway (`fuser 0.16` without the `libfuse`
+feature panics on non-Linux targets). macOS archives are therefore not published.
 `rorch doctor` reports platform-specific prerequisites.
 
 

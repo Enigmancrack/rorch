@@ -13,7 +13,10 @@ so no macOS archive is published and no macOS claim is made. See *Known limitati
 ### Added
 - Native macOS CI on `macos-13` (Intel) and `macos-14` (Apple Silicon): format, clippy, the full
   test suite, a `--release` build and a `--version` check of the built binary on both
-  architectures.
+  architectures. The jobs are gated behind the `ENABLE_MACOS_CI` repository variable, because
+  this account cannot use GitHub-hosted macOS runners (`The configuration
+  'macos-14-arm64-us-default' is not supported`); the job definition is unchanged for the day a
+  macOS runner is available.
 - A non-gating macOS job that records whether the external `mcpfs` backend builds against
   macFUSE, so the blocker stays visible in CI instead of being assumed away.
 - Platform-aware process liveness, mount-table inspection and unmounting in `src/platform.rs`,
