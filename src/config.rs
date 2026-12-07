@@ -121,6 +121,8 @@ pub struct Config {
     pub override_agent: String,
     /// Create worker sessions as top-level sessions instead of children of the current chat.
     pub top_level: bool,
+    /// Session created for this run when rorch was started outside a chat session.
+    pub run_parent: String,
     /// Post a `subagent` card into the parent session so the TUI nests the worker under the run.
     pub link_parent: bool,
     pub title_template: String,
@@ -194,6 +196,7 @@ impl Default for Config {
             // Children by default: workers are parallel sub-agents of the run that started them,
             // which is how the TUI panel and the mobile app present sub-agents.
             top_level: false,
+            run_parent: String::new(),
             link_parent: true,
             title_template: "rorch: {role} · {short} · {run}".into(),
             api_url: String::new(),
@@ -641,6 +644,9 @@ impl Config {
     }
 
     pub fn parent_session(&self) -> String {
+        if !self.run_parent.is_empty() {
+            return self.run_parent.clone();
+        }
         if self.top_level {
             return String::new();
         }
