@@ -55,7 +55,14 @@ jobs:
         run: |
           set -euo pipefail
           NAME=rorch-${{ matrix.target }}
-          strip target/${{ matrix.target }}/release/rorch || true
+          # strip must match the target architecture: the host strip refuses a
+          # foreign object file, the cross strip handles it.
+          if [ "${{ matrix.target }}" = "aarch64-unknown-linux-gnu" ]; then
+            STRIP=aarch64-linux-gnu-strip
+          else
+            STRIP=strip
+          fi
+          "$STRIP" target/${{ matrix.target }}/release/rorch
           tar -czf "$NAME.tar.gz" -C target/${{ matrix.target }}/release rorch
           sha256sum "$NAME.tar.gz" > "$NAME.tar.gz.sha256"
           sha256sum -c "$NAME.tar.gz.sha256"
@@ -63,14 +70,25 @@ jobs:
       - name: Emulation for the aarch64 binary
         if: matrix.target == 'aarch64-unknown-linux-gnu'
         run: |
+          set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y qemu-user-static
+          # qemu-user-static is a virtual package on newer Ubuntu images and is
+          # provided by qemu-user-binfmt / qemu-user-binfmt-hwe.
+          if apt-cache show qemu-user-binfmt >/dev/null 2>&1; then
+            sudo apt-get install -y qemu-user-binfmt qemu-user
+          else
+            sudo apt-get install -y qemu-user-static
+          fi
       - name: Verify the binary runs and reports this version
         run: |
           set -euo pipefail
           BIN=target/${{ matrix.target }}/release/rorch
           if [ "${{ matrix.target }}" = "aarch64-unknown-linux-gnu" ]; then
-            got=$(qemu-aarch64-static -L /usr/aarch64-linux-gnu "$BIN" --version)
+            if command -v qemu-aarch64-static >/dev/null 2>&1; then
+              got=$(qemu-aarch64-static -L /usr/aarch64-linux-gnu "$BIN" --version)
+            else
+              got=$("$BIN" --version)
+            fi
           else
             got=$("$BIN" --version)
           fi
