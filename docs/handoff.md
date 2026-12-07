@@ -15,8 +15,9 @@ State of the project for whoever (agent or human) continues next. Companion to
 - **Language:** Rust only, no runtime inside the crate besides a running OpenCode server and
   an OpenAI-compatible brain endpoint.
 - **Code gate (Linux, 2026-12-07):** `cargo fmt --check`, `cargo clippy --all-targets -- -D
-  warnings`, `cargo test --all-targets` (86 tests), `rust-anything spec check .` (6/6 cases) and
-  `rustup run 1.89.0 cargo check --all-targets` all pass on the 2.4.4 tree.
+  warnings`, `cargo test --all-targets` (99 tests), `rust-anything spec check .` (6/6 cases) and
+  `rustup run 1.89.0 cargo check --all-targets` all pass on the 2.4.4 tree plus the planning and
+  run-recovery hardening.
 - **macOS gate:** blocked on two independent things. (a) `src/platform.rs` typechecks for
   `aarch64-apple-darwin` and `x86_64-apple-darwin`, and the CI jobs for `macos-13` (Intel) and
   `macos-14` (Apple Silicon) are written, but they are gated behind the `ENABLE_MACOS_CI`
@@ -27,11 +28,12 @@ State of the project for whoever (agent or human) continues next. Companion to
 - **Spec gate:** `rust-anything spec check .` with six approved CLI cases (the `version` and
   `mcpfs_help` snapshots were approved on 2026-12-05).
 - **Coverage of behaviour:** API client (retry, poll, interrupt, export, bounded bodies), full
-  pipeline (pass, replan once, invalid plan fallback, brain-outage plan fallback, unverified
-  verdict, `--no-brain` path, bus questions, resume without re-dispatch), brain fallback chain,
-  SQLite store, bus round-trip, migration from an old ledger and refusal of a newer one, tool
-  jail and shell sandbox attacks, config precedence and clamping, CLI surface and exit codes,
-  the `mcpfs` mount lifecycle (state, wrappers, clean errors).
+  pipeline (pass, replan once, planning repair and local fallback, DAG cycle rejection, stalled
+  resume failure, retry of failed runs, safe live-session recovery, worker panic, cancellation,
+  brain outage/unverified verdict, `--no-brain`, bus questions), brain fallback chain, SQLite
+  store (including corrupt acceptance/dependency data), bus round-trip, migration from an old
+  ledger and refusal of a newer one, tool jail and shell sandbox attacks, config precedence and
+  clamping, CLI surface and exit codes, the `mcpfs` mount lifecycle (state, wrappers, clean errors).
 
 ## How to verify a checkout in two minutes
 

@@ -377,6 +377,7 @@ async fn run_command(
         api.clone(),
         brain.clone(),
         bus.clone(),
+        store.clone(),
         live.clone(),
         stream,
     ));
