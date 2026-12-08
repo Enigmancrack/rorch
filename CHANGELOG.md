@@ -4,6 +4,45 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [2.6.0] — 2026-12-08
+
+Planning and verification became optional steps instead of fixed ones, and `rorch doctor` stopped
+probing the brain endpoint when the brain is a child session of the calling chat.
+
+### Added
+- `run --plan <PATH>`: dispatch a plan from a JSON file (`model::Plan`, one `tasks` array) and
+  skip the brain plan call entirely; the file goes through the same validation a brain plan
+  does (non-empty, unique IDs, known roles, existing dependency references, no cycles,
+  `[run] max_tasks`), an invalid file is a usage error (exit `2`) naming the violation, and a
+  valid one records `plan: file <path>`. Verification still asks the brain unless `--no-verify`.
+- `run --dry-run`: run the planning phase only (the `--plan` file or the brain), print the plan
+  as a table or as `run --json` with `"dry_run": true`, and exit `0` before the run-session
+  bootstrap — no session, no store row, no dispatch. `--dry-run --no-brain` without `--plan` is
+  a usage error: there is nothing to plan.
+- `run --no-verify`: skip the verify call, so the run ends `unverified` with a `WARN` and the
+  acceptance criteria left to the operator, the same shape as a verification outage.
+  `--strict --no-verify` is refused as contradictory (exit `2`), and `--plan --no-brain` uses
+  the same path, so that combination makes no LLM call at all.
+
+### Fixed
+- `rorch doctor` with `[llm] via = "session"` no longer resolves the model over HTTP and no
+  longer preflights the brain endpoint. It used to print `model auto (unresolved: …)` and fail
+  `--deep` with `Model auto not available`/`HTTP 400` on a configuration whose runs never call
+  that endpoint. Doctor now prints one `brain   session · …` line, and `--deep` only checks that
+  `OPENCODE_SESSION_ID` is set (missing is exit `1` naming the variable). `via = "http"` keeps
+  the old preflight, and the real checks (config, opencode binary, server, state dir, ledger)
+  still fail the command.
+- The after-run `WARN` names why verification did not happen, in one message shared by every
+  path: `verification skipped by --no-verify` for a deliberate skip and `brain unavailable` only
+  for a real outage, so the operator can tell the two apart. The `--strict --no-verify` refusal
+  (exit `2`) is covered by `strict_no_verify_exits_2` in `tests/cli.rs`.
+- `rorch doctor` always names an absolute state dir: `RORCH_STORE` is resolved against the CWD
+  and made absolute even when `$HOME` is relative or empty, instead of being joined onto `$HOME`
+  verbatim. The writability probe now asks `access(W_OK)` instead of reading
+  `Permissions::readonly()`, so a root-owned 0755 state dir is reported as not writable to an
+  unprivileged caller instead of being blessed and failing on the first `Store::open`; pinned by
+  `doctor_rejects_a_root_owned_0755_state_dir_for_an_unprivileged_caller` in `tests/cli.rs`.
+
 ## [2.5.0] — 2026-12-07
 
 rorch now behaves like a native delegator: runs started from a plain shell create their own run

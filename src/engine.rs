@@ -6,10 +6,11 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use owo_colors::OwoColorize;
 use serde_json::Value;
 use tokio::sync::Semaphore;
@@ -113,6 +114,17 @@ pub struct Engine {
     live: LiveSessions,
     cancel: CancellationToken,
     stream: bool,
+    plan_file: Option<PlanFile>,
+    no_verify: bool,
+}
+
+/// A plan supplied with `--plan`, already read and validated. The first round
+/// dispatches it verbatim; a later round (after a failed verify) asks the brain
+/// again when one is available.
+#[derive(Debug, Clone)]
+pub struct PlanFile {
+    pub path: PathBuf,
+    pub tasks: Vec<Task>,
 }
 
 impl Engine {
@@ -137,7 +149,21 @@ impl Engine {
             live,
             cancel: CancellationToken::new(),
             stream,
+            plan_file: None,
+            no_verify: false,
         }
+    }
+
+    /// Dispatch the plan read from `--plan` in the first round instead of asking the brain.
+    pub fn with_plan_file(mut self, plan: PlanFile) -> Self {
+        self.plan_file = Some(plan);
+        self
+    }
+
+    /// Skip the verify call: the run ends `unverified`, acceptance stays with the operator.
+    pub fn without_verify(mut self) -> Self {
+        self.no_verify = true;
+        self
     }
 
     pub fn cancel_handle(&self) -> CancellationToken {
@@ -364,11 +390,35 @@ impl Engine {
 
             self.store.set_phase(&state.run_id, "verify").await?;
             self.print_phase("verify");
-            let Some(verdict) = self
-                .with_heartbeat("verify (brain)", self.verify(state))
-                .await
-            else {
-                bail!("cancelled");
+            let verdict = if self.no_verify {
+                eprintln!(
+                    "{}",
+                    "WARN verification skipped by --no-verify: acceptance is left to the operator."
+                        .yellow()
+                        .bold()
+                );
+                self.event(
+                    &state.run_id,
+                    "verify",
+                    "warn",
+                    None,
+                    "verification skipped by --no-verify",
+                    None,
+                )
+                .await;
+                Verdict::unverified_with(vec![
+                    "verification skipped by --no-verify".to_string(),
+                    "run the acceptance criteria yourself; nothing checked the deliverable"
+                        .to_string(),
+                ])
+            } else {
+                let Some(verdict) = self
+                    .with_heartbeat("verify (brain)", self.verify(state))
+                    .await
+                else {
+                    bail!("cancelled");
+                };
+                verdict
             };
             state.verdict = Some(verdict.verdict.clone());
             state.issues = verdict.issues.clone();
@@ -420,118 +470,54 @@ impl Engine {
     }
 
     async fn plan(&self, state: &RunState) -> Result<Vec<Task>> {
-        let acceptance = acceptance_text(&state.acceptance);
-        let feedback = if state.issues.is_empty() {
-            String::new()
+        let plan_file = if state.round == 0 {
+            self.plan_file.as_ref()
         } else {
-            format!(
-                "PREVIOUS ATTEMPT FAILED VERIFICATION:\n{}\n\n",
-                state
-                    .issues
-                    .iter()
-                    .map(|issue| format!("- {issue}"))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            )
+            None
         };
-        let prompt = PLAN_PROMPT
-            .replace("{goal}", &state.goal)
-            .replace("{acceptance}", &acceptance)
-            .replace("{feedback}", &feedback)
-            .replace("{max_tasks}", &self.cfg.max_tasks.to_string());
-        let raw = match self.brain.ask(&prompt).await {
-            Ok(raw) => raw,
-            Err(err) => {
-                return Ok(self
-                    .degraded_plan(
-                        state,
-                        &format!("planning request failed: {err}"),
-                        Some(&err),
-                    )
-                    .await);
-            }
-        };
-        let plan = match parse_and_validate_plan(&raw, self.cfg.max_tasks) {
-            Ok(plan) => plan,
-            Err(problem) => {
-                eprintln!("[rorch] invalid plan, requesting repair: {problem}");
-                let detail = event_detail(&problem.to_string(), 240);
-                self.event(
-                    &state.run_id,
-                    "plan",
-                    "warn",
-                    None,
-                    &format!("invalid plan ({detail}); requesting repair"),
-                    None,
-                )
-                .await;
-                let repair_detail = event_detail(&problem.to_string(), 240);
-                let repair = REPAIR_PROMPT
-                    .replace("{problem}", &repair_detail)
-                    .replace("{goal}", &state.goal)
-                    .replace("{acceptance}", &acceptance)
-                    .replace("{max_tasks}", &self.cfg.max_tasks.to_string());
-                let raw = match self.brain.ask(&repair).await {
-                    Ok(raw) => raw,
-                    Err(err) => {
-                        return Ok(self
-                            .degraded_plan(
-                                state,
-                                &format!("plan repair failed after {problem}: {err}"),
-                                Some(&err),
-                            )
-                            .await);
-                    }
-                };
-                match parse_and_validate_plan(&raw, self.cfg.max_tasks) {
-                    Ok(plan) => plan,
-                    Err(repair_problem) => {
-                        return Ok(self
-                            .degraded_plan(
-                                state,
-                                &format!("plan remained invalid after repair: {repair_problem}"),
-                                None,
-                            )
-                            .await);
-                    }
-                }
-            }
-        };
-        let mut tasks = plan.tasks;
-        tasks = normalise_tasks(&mut tasks, &state.goal);
-        Ok(tasks)
-    }
-
-    /// Planning failures degrade to one local coder task carrying the goal and
-    /// acceptance criteria; the reason is retained in the run event log.
-    async fn degraded_plan(
-        &self,
-        state: &RunState,
-        reason: &str,
-        brain_error: Option<&anyhow::Error>,
-    ) -> Vec<Task> {
-        eprintln!("[rorch] planning degraded: {reason}");
-        if let Some(err) = brain_error {
-            self.record_brain_failure(&state.run_id, "plan", err).await;
-        }
-        let detail = event_detail(reason, 500);
-        self.event(
-            &state.run_id,
-            "plan",
-            "warn",
-            None,
-            &format!("planning degraded: local plan (one coder task): {detail}"),
-            None,
+        let draft = draft_plan(
+            &self.cfg,
+            self.brain.as_ref(),
+            &state.goal,
+            &state.acceptance,
+            &state.issues,
+            plan_file,
         )
         .await;
-        let brief = format!(
-            "GOAL:\n{}\n\nACCEPTANCE CRITERIA:\n{}\n\nYou are the only worker. Carry out the goal \
-             directly and report the evidence for every acceptance criterion. Do not assume another \
-             agent will do part of it.",
-            state.goal,
-            acceptance_text(&state.acceptance)
-        );
-        vec![Task::work("t1", "coder", brief)]
+        if let Some(path) = &draft.file {
+            if self.stream {
+                println!(
+                    "  plan: file {} · {} task(s)",
+                    path.display(),
+                    draft.tasks.len()
+                );
+            }
+            self.event(
+                &state.run_id,
+                "plan",
+                "info",
+                None,
+                &format!("plan: file {}", path.display()),
+                None,
+            )
+            .await;
+        }
+        for note in &draft.notes {
+            eprintln!("[rorch] {}", note.console());
+            self.event(
+                &state.run_id,
+                "plan",
+                "warn",
+                None,
+                &note.event_message(),
+                None,
+            )
+            .await;
+        }
+        if let Some(err) = &draft.brain_error {
+            self.record_brain_failure(&state.run_id, "plan", err).await;
+        }
+        Ok(draft.tasks)
     }
 
     /// Record one event per failed brain request, so `rorch logs` shows the model,
@@ -1149,6 +1135,191 @@ fn parse_json(raw: &str) -> Option<Value> {
         return None;
     }
     serde_json::from_str::<Value>(&trimmed[start..=end]).ok()
+}
+
+/// A planning-phase warning: the engine persists it as a `plan` event, `--dry-run`
+/// prints it, because a dry run has no store to write to.
+#[derive(Debug, Clone)]
+pub enum PlanNote {
+    /// The brain answer failed validation and one repair request was sent.
+    Repairing(String),
+    /// Planning fell back to one local coder task carrying the goal.
+    Degraded(String),
+}
+
+impl PlanNote {
+    /// Console text shared by the engine's stderr line and the dry run.
+    pub fn console(&self) -> String {
+        match self {
+            PlanNote::Repairing(problem) => format!("invalid plan, requesting repair: {problem}"),
+            PlanNote::Degraded(reason) => format!("planning degraded: {reason}"),
+        }
+    }
+
+    /// The same note in the run event log, truncated to the event budget.
+    fn event_message(&self) -> String {
+        match self {
+            PlanNote::Repairing(problem) => {
+                format!(
+                    "invalid plan ({}); requesting repair",
+                    event_detail(problem, 240)
+                )
+            }
+            PlanNote::Degraded(reason) => format!(
+                "planning degraded: local plan (one coder task): {}",
+                event_detail(reason, 500)
+            ),
+        }
+    }
+}
+
+/// Outcome of the planning phase, without persistence.
+pub struct PlanDraft {
+    pub tasks: Vec<Task>,
+    pub notes: Vec<PlanNote>,
+    pub brain_error: Option<anyhow::Error>,
+    /// Set when the plan came from `--plan`.
+    pub file: Option<PathBuf>,
+}
+
+/// Read and validate a `--plan` file through the same checks a brain plan goes
+/// through: deserialize into `Plan`, `validate_plan`, then `normalise_tasks`.
+pub fn load_plan_file(path: &Path, max_tasks: usize, goal: &str) -> Result<PlanFile> {
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("cannot read the plan file {}", path.display()))?;
+    let plan = parse_plan(&raw)
+        .ok_or_else(|| anyhow!("the file is not a plan JSON object with a \"tasks\" array"))?;
+    validate_plan(&plan, max_tasks)?;
+    let mut tasks = plan.tasks;
+    let tasks = normalise_tasks(&mut tasks, goal);
+    Ok(PlanFile {
+        path: path.to_path_buf(),
+        tasks,
+    })
+}
+
+/// The planning phase: a `--plan` file, or the brain with one repair attempt.
+/// A failure degrades to one local coder task instead of aborting, and the notes
+/// say why. No store access, so `--dry-run` can call it.
+pub async fn draft_plan(
+    cfg: &Config,
+    brain: &dyn Brain,
+    goal: &str,
+    acceptance: &[String],
+    issues: &[String],
+    plan_file: Option<&PlanFile>,
+) -> PlanDraft {
+    if let Some(plan_file) = plan_file {
+        return PlanDraft {
+            tasks: plan_file.tasks.clone(),
+            notes: Vec::new(),
+            brain_error: None,
+            file: Some(plan_file.path.clone()),
+        };
+    }
+    let prompt = plan_prompt(goal, acceptance, issues, cfg.max_tasks);
+    let raw = match brain.ask(&prompt).await {
+        Ok(raw) => raw,
+        Err(err) => {
+            return degraded_draft(
+                goal,
+                acceptance,
+                format!("planning request failed: {err}"),
+                Some(err),
+                Vec::new(),
+            );
+        }
+    };
+    let mut notes = Vec::new();
+    let plan = match parse_and_validate_plan(&raw, cfg.max_tasks) {
+        Ok(plan) => plan,
+        Err(problem) => {
+            notes.push(PlanNote::Repairing(problem.to_string()));
+            let repair = repair_prompt(&problem.to_string(), goal, acceptance, cfg.max_tasks);
+            let raw = match brain.ask(&repair).await {
+                Ok(raw) => raw,
+                Err(err) => {
+                    return degraded_draft(
+                        goal,
+                        acceptance,
+                        format!("plan repair failed after {problem}: {err}"),
+                        Some(err),
+                        notes,
+                    );
+                }
+            };
+            match parse_and_validate_plan(&raw, cfg.max_tasks) {
+                Ok(plan) => plan,
+                Err(repair_problem) => {
+                    return degraded_draft(
+                        goal,
+                        acceptance,
+                        format!("plan remained invalid after repair: {repair_problem}"),
+                        None,
+                        notes,
+                    );
+                }
+            }
+        }
+    };
+    let mut tasks = plan.tasks;
+    PlanDraft {
+        tasks: normalise_tasks(&mut tasks, goal),
+        notes,
+        brain_error: None,
+        file: None,
+    }
+}
+
+fn plan_prompt(goal: &str, acceptance: &[String], issues: &[String], max_tasks: usize) -> String {
+    let feedback = if issues.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "PREVIOUS ATTEMPT FAILED VERIFICATION:\n{}\n\n",
+            issues
+                .iter()
+                .map(|issue| format!("- {issue}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        )
+    };
+    PLAN_PROMPT
+        .replace("{goal}", goal)
+        .replace("{acceptance}", &acceptance_text(acceptance))
+        .replace("{feedback}", &feedback)
+        .replace("{max_tasks}", &max_tasks.to_string())
+}
+
+fn repair_prompt(problem: &str, goal: &str, acceptance: &[String], max_tasks: usize) -> String {
+    REPAIR_PROMPT
+        .replace("{problem}", &event_detail(problem, 240))
+        .replace("{goal}", goal)
+        .replace("{acceptance}", &acceptance_text(acceptance))
+        .replace("{max_tasks}", &max_tasks.to_string())
+}
+
+fn degraded_draft(
+    goal: &str,
+    acceptance: &[String],
+    reason: String,
+    brain_error: Option<anyhow::Error>,
+    mut notes: Vec<PlanNote>,
+) -> PlanDraft {
+    let brief = format!(
+        "GOAL:\n{}\n\nACCEPTANCE CRITERIA:\n{}\n\nYou are the only worker. Carry out the goal \
+         directly and report the evidence for every acceptance criterion. Do not assume another \
+         agent will do part of it.",
+        goal,
+        acceptance_text(acceptance)
+    );
+    notes.push(PlanNote::Degraded(reason));
+    PlanDraft {
+        tasks: vec![Task::work("t1", "coder", brief)],
+        notes,
+        brain_error,
+        file: None,
+    }
 }
 
 fn parse_plan(raw: &str) -> Option<Plan> {

@@ -1,6 +1,15 @@
 //! CLI surface: version, help, graph, usage errors and `explain`.
 
+use std::net::TcpListener;
+use std::path::Path;
 use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use wiremock::matchers::{body_string_contains, method, path as url_path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn rorch() -> Command {
     Command::new(env!("CARGO_BIN_EXE_rorch"))
@@ -343,4 +352,1093 @@ fn strict_refuses_a_config_that_needed_repair() {
     assert_eq!(out.status.code(), Some(1), "{text}");
     assert!(text.contains("--strict"), "{text}");
     assert!(text.contains("max_parallel"), "{text}");
+}
+
+// --- run --plan / --dry-run / --no-verify ----------------------------------
+//
+// The binary is driven for real; everything it could touch is faked:
+// * the brain is a wiremock OpenAI endpoint whose answer depends on the prompt,
+// * workers are the `subagent` executor pointed at a shell script that prints a
+//   deliverable (no OpenCode server, no model),
+// * `[subagent] top_level = true` keeps the run session-less, so no API call is
+//   made for workers at all.
+
+fn stub_opencode(dir: &Path) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join("opencode-stub");
+    std::fs::write(&path, "#!/bin/sh\nprintf 'stub worker deliverable\\n'\n").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+fn stub_config(dir: &Path, base_url: &str, executor: &str) -> std::path::PathBuf {
+    let path = dir.join("config.toml");
+    std::fs::write(
+        &path,
+        format!(
+            "[run]\nexecutor = {executor:?}\nmax_rounds = 1\ntask_timeout = 60\n\
+             [subagent]\ntop_level = true\n\
+             [llm]\nbase_url = {base_url:?}\nmodel = \"stub\"\napi_key = \"test\"\n"
+        ),
+    )
+    .unwrap();
+    path
+}
+
+fn isolated(dir: &Path, config: &Path, api_url: &str, opencode: &Path) -> Command {
+    let mut cmd = rorch();
+    cmd.env("RORCH_CONFIG", config)
+        .env("RORCH_STORE", dir.join("runs.sqlite"))
+        .env("RORCH_BUS_DB", dir.join("bus.sqlite"))
+        .env("RORCH_API_URL", api_url)
+        .env("RORCH_OPENCODE_BIN", opencode)
+        .env_remove("OPENCODE_SESSION_ID")
+        .env_remove("RORCH_PARENT_SESSION")
+        .env_remove("RORCH_BASE_URL")
+        .env_remove("RORCH_MODEL")
+        .env_remove("RORCH_EXECUTOR")
+        .env_remove("RORCH_VIA")
+        .env_remove("RORCH_API_PASSWORD")
+        .env_remove("RORCH_LINK_PARENT")
+        .env_remove("RORCH_WORKDIR");
+    cmd
+}
+
+fn chat_reply(content: &str) -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_json(json!({
+        "choices": [{"message": {"role": "assistant", "content": content}}]
+    }))
+}
+
+async fn request_bodies(server: &MockServer) -> Vec<String> {
+    server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .map(|request| String::from_utf8_lossy(&request.body).into_owned())
+        .collect()
+}
+
+const FILE_PLAN: &str = r#"{"tasks":[{"id":"t-file","role":"writer","brief":"write the deliverable","depends_on":[]}]}"#;
+
+#[tokio::test]
+async fn plan_file_uses_file_tasks() {
+    let dir = tempfile::tempdir().unwrap();
+    let opencode = stub_opencode(dir.path());
+    let plan_path = dir.path().join("plan.json");
+    std::fs::write(&plan_path, FILE_PLAN).unwrap();
+
+    let brain = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(url_path("/v1/chat/completions"))
+        .and(body_string_contains("Merge the worker outputs"))
+        .respond_with(chat_reply("merged deliverable"))
+        .mount(&brain)
+        .await;
+    Mock::given(method("POST"))
+        .and(url_path("/v1/chat/completions"))
+        .and(body_string_contains("Check the deliverable"))
+        .respond_with(chat_reply(r#"{"verdict":"pass","issues":[]}"#))
+        .mount(&brain)
+        .await;
+
+    let config = stub_config(dir.path(), &format!("{}/v1", brain.uri()), "subagent");
+    let out = isolated(dir.path(), &config, "http://127.0.0.1:1", &opencode)
+        .args(["run", "plan from a file", "-a", "the deliverable", "--plan"])
+        .arg(&plan_path)
+        .args(["--thread-id", "planfile1", "--json"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(out.status.success(), "{stderr}");
+    let value: Value = serde_json::from_slice(&out.stdout).expect("run --json emits JSON");
+    let tasks = value["tasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), 1, "{value}");
+    assert_eq!(tasks[0]["id"], "t-file", "{value}");
+    assert_eq!(tasks[0]["role"], "writer", "{value}");
+    assert_eq!(tasks[0]["ok"], true, "{value}");
+    assert_eq!(value["verdict"], "pass", "{value}");
+
+    let bodies = request_bodies(&brain).await;
+    assert!(
+        bodies
+            .iter()
+            .any(|body| body.contains("Check the deliverable")),
+        "the brain never verified: {bodies:?}"
+    );
+    assert!(
+        !bodies.iter().any(|body| body.contains("planning node")),
+        "--plan still asked the brain to plan: {bodies:?}"
+    );
+
+    let store = rorch::store::Store::open(&dir.path().join("runs.sqlite"))
+        .await
+        .unwrap();
+    let events = store.events("planfile1", 100).await.unwrap();
+    assert!(
+        events.iter().any(|event| event.contains("plan: file")),
+        "no plan: file event: {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn plan_file_no_brain_skips_llm() {
+    let dir = tempfile::tempdir().unwrap();
+    let opencode = stub_opencode(dir.path());
+    let plan_path = dir.path().join("plan.json");
+    std::fs::write(&plan_path, FILE_PLAN).unwrap();
+
+    let brain = MockServer::start().await;
+    let config = stub_config(dir.path(), &format!("{}/v1", brain.uri()), "subagent");
+    let out = isolated(dir.path(), &config, "http://127.0.0.1:1", &opencode)
+        .args(["run", "plan from a file", "--plan"])
+        .arg(&plan_path)
+        .args(["--no-brain", "--thread-id", "planfile2", "--json"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(out.status.success(), "{stderr}");
+    let value: Value = serde_json::from_slice(&out.stdout).expect("run --json emits JSON");
+    assert_eq!(value["verdict"], "unverified", "{value}");
+    assert_eq!(value["tasks"][0]["id"], "t-file", "{value}");
+    assert!(
+        request_bodies(&brain).await.is_empty(),
+        "--plan --no-brain made an LLM call"
+    );
+}
+
+#[tokio::test]
+async fn plan_file_dry_run_prints_plan() {
+    let dir = tempfile::tempdir().unwrap();
+    let opencode = stub_opencode(dir.path());
+    let plan_path = dir.path().join("plan.json");
+    std::fs::write(&plan_path, FILE_PLAN).unwrap();
+
+    let api = MockServer::start().await;
+    let store_path = dir.path().join("runs.sqlite");
+    let before = rorch::store::Store::open(&store_path)
+        .await
+        .unwrap()
+        .list_runs(50)
+        .await
+        .unwrap()
+        .len();
+
+    let config = stub_config(dir.path(), "http://127.0.0.1:1/v1", "subagent");
+    let out = isolated(dir.path(), &config, &api.uri(), &opencode)
+        .args(["run", "plan from a file", "--plan"])
+        .arg(&plan_path)
+        .args(["--dry-run", "--thread-id", "dryfile1"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(out.status.success(), "{stderr}");
+    assert!(stdout.contains("PLAN (dry run)"), "{stdout}");
+    assert!(stdout.contains("t-file"), "{stdout}");
+    assert!(
+        !stderr.contains("[rorch] run session"),
+        "a dry run created a session: {stderr}"
+    );
+    assert!(
+        api.received_requests().await.unwrap_or_default().is_empty(),
+        "a dry run talked to the OpenCode API"
+    );
+    let after = rorch::store::Store::open(&store_path)
+        .await
+        .unwrap()
+        .list_runs(50)
+        .await
+        .unwrap()
+        .len();
+    assert_eq!(before, after, "a dry run wrote a store row");
+}
+
+#[tokio::test]
+async fn dry_run_prints_brain_plan() {
+    let dir = tempfile::tempdir().unwrap();
+    let opencode = stub_opencode(dir.path());
+
+    let api = MockServer::start().await;
+    let brain = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(url_path("/v1/chat/completions"))
+        .and(body_string_contains("planning node"))
+        .respond_with(chat_reply(
+            r#"{"tasks":[{"id":"t-brain","role":"researcher","brief":"find facts","depends_on":[]}]}"#,
+        ))
+        .mount(&brain)
+        .await;
+
+    let store_path = dir.path().join("runs.sqlite");
+    let before = rorch::store::Store::open(&store_path)
+        .await
+        .unwrap()
+        .list_runs(50)
+        .await
+        .unwrap()
+        .len();
+
+    let config = stub_config(dir.path(), &format!("{}/v1", brain.uri()), "subagent");
+    let out = isolated(dir.path(), &config, &api.uri(), &opencode)
+        .args([
+            "run",
+            "plan in the brain",
+            "-a",
+            "facts",
+            "--dry-run",
+            "--thread-id",
+            "drybrain1",
+        ])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(out.status.success(), "{stderr}");
+    assert!(stdout.contains("PLAN (dry run)"), "{stdout}");
+    assert!(stdout.contains("t-brain"), "{stdout}");
+    assert!(stdout.contains("researcher"), "{stdout}");
+    assert!(
+        !stderr.contains("[rorch] run session"),
+        "a dry run created a session: {stderr}"
+    );
+    assert!(
+        api.received_requests().await.unwrap_or_default().is_empty(),
+        "a dry run talked to the OpenCode API"
+    );
+    let after = rorch::store::Store::open(&store_path)
+        .await
+        .unwrap()
+        .list_runs(50)
+        .await
+        .unwrap()
+        .len();
+    assert_eq!(before, after, "a dry run wrote a store row");
+}
+
+#[tokio::test]
+async fn no_brain_behaviour_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let opencode = stub_opencode(dir.path());
+    let config = stub_config(dir.path(), "http://127.0.0.1:1/v1", "subagent");
+    let out = isolated(dir.path(), &config, "http://127.0.0.1:1", &opencode)
+        .args([
+            "run",
+            "one local task",
+            "--no-brain",
+            "--thread-id",
+            "nobrain1",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(out.status.success(), "{stderr}");
+    let value: Value = serde_json::from_slice(&out.stdout).expect("run --json emits JSON");
+    let tasks = value["tasks"].as_array().unwrap();
+    assert_eq!(
+        tasks.len(),
+        1,
+        "--no-brain must stay one local task: {value}"
+    );
+    assert_eq!(tasks[0]["id"], "t1", "{value}");
+    assert_eq!(tasks[0]["role"], "coder", "{value}");
+}
+
+#[tokio::test]
+async fn no_verify_skips_verify_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let opencode = stub_opencode(dir.path());
+
+    let brain = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(url_path("/v1/chat/completions"))
+        .and(body_string_contains("planning node"))
+        .respond_with(chat_reply(
+            r#"{"tasks":[{"id":"t1","role":"researcher","brief":"find facts","depends_on":[]}]}"#,
+        ))
+        .mount(&brain)
+        .await;
+    Mock::given(method("POST"))
+        .and(url_path("/v1/chat/completions"))
+        .and(body_string_contains("Merge the worker outputs"))
+        .respond_with(chat_reply("merged deliverable"))
+        .mount(&brain)
+        .await;
+    Mock::given(method("POST"))
+        .and(url_path("/v1/chat/completions"))
+        .and(body_string_contains("Check the deliverable"))
+        .respond_with(chat_reply(r#"{"verdict":"pass","issues":[]}"#))
+        .mount(&brain)
+        .await;
+
+    let config = stub_config(dir.path(), &format!("{}/v1", brain.uri()), "subagent");
+    let out = isolated(dir.path(), &config, "http://127.0.0.1:1", &opencode)
+        .args([
+            "run",
+            "skip the verdict",
+            "-a",
+            "the deliverable",
+            "--no-verify",
+            "--thread-id",
+            "noverify1",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(out.status.success(), "{stderr}");
+    let value: Value = serde_json::from_slice(&out.stdout).expect("run --json emits JSON");
+    assert_eq!(value["verdict"], "unverified", "{value}");
+    assert!(
+        stderr.contains(
+            "WARN verification skipped by --no-verify: acceptance is left to the operator."
+        ),
+        "missing WARN on stderr: {stderr}"
+    );
+    let bodies = request_bodies(&brain).await;
+    assert!(
+        !bodies
+            .iter()
+            .any(|body| body.contains("Check the deliverable")),
+        "--no-verify still called the brain to verify: {bodies:?}"
+    );
+}
+
+// `--strict` rejects an unverified run and `--no-verify` guarantees one, so the pair is a
+// usage error: clap must reject it before any config, store or brain is touched.
+#[test]
+fn strict_no_verify_exits_2() {
+    let dir = tempfile::tempdir().unwrap();
+    let opencode = stub_opencode(dir.path());
+    let config = stub_config(dir.path(), "http://127.0.0.1:1/v1", "subagent");
+    let out = isolated(dir.path(), &config, "http://127.0.0.1:1", &opencode)
+        .args([
+            "run",
+            "strict and no-verify",
+            "-a",
+            "the deliverable",
+            "--no-verify",
+            "--strict",
+        ])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(!out.status.success(), "{stderr}");
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("cannot be used with"), "{stderr}");
+    assert!(stderr.contains("--no-verify"), "{stderr}");
+    assert!(stderr.contains("--strict"), "{stderr}");
+}
+
+#[test]
+fn plan_file_invalid_exits_2() {
+    let dir = tempfile::tempdir().unwrap();
+    let opencode = stub_opencode(dir.path());
+    let config = stub_config(dir.path(), "http://127.0.0.1:1/v1", "subagent");
+
+    let missing = dir.path().join("missing-plan.json");
+    let out = isolated(dir.path(), &config, "http://127.0.0.1:1", &opencode)
+        .args(["run", "plan from a missing file", "--plan"])
+        .arg(&missing)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("cannot read the plan file"), "{stderr}");
+
+    let invalid = dir.path().join("invalid-plan.json");
+    std::fs::write(
+        &invalid,
+        r#"{"tasks":[{"id":"t1","role":"captain","brief":"x","depends_on":[]}]}"#,
+    )
+    .unwrap();
+    let out = isolated(dir.path(), &config, "http://127.0.0.1:1", &opencode)
+        .args(["run", "plan from an invalid file", "--plan"])
+        .arg(&invalid)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("unsupported role"), "{stderr}");
+    assert!(stderr.contains("captain"), "{stderr}");
+}
+
+#[test]
+fn dry_run_no_brain_without_plan_exits_2() {
+    let dir = tempfile::tempdir().unwrap();
+    let opencode = stub_opencode(dir.path());
+    let config = stub_config(dir.path(), "http://127.0.0.1:1/v1", "subagent");
+    let out = isolated(dir.path(), &config, "http://127.0.0.1:1", &opencode)
+        .args(["run", "nothing to plan", "--dry-run", "--no-brain"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("nothing to plan"), "{stderr}");
+}
+
+// --- doctor with via = "session" -------------------------------------------
+//
+// `[llm] via = "session"` runs the brain inside the calling chat session. Doctor
+// used to resolve the model and preflight the endpoint anyway, so it reported
+// "Model auto not available"/"HTTP 400" on a configuration the run never sends.
+// The regression test points `[llm] base_url` at a listener that counts every
+// accepted connection: a clean `doctor --deep` must accept zero.
+
+/// A listener standing in for the brain endpoint. It never answers: it only
+/// counts the TCP connections a `doctor` run makes to it.
+struct BrainProbe {
+    url: String,
+    connections: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl BrainProbe {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind brain probe");
+        listener
+            .set_nonblocking(true)
+            .expect("brain probe non-blocking");
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let connections = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let counted = Arc::clone(&connections);
+        let halted = Arc::clone(&stop);
+        let thread = std::thread::spawn(move || {
+            while !halted.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        counted.fetch_add(1, Ordering::SeqCst);
+                        drop(stream);
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            url,
+            connections,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    /// Drain anything still queued and stop counting.
+    fn accepted(&mut self) -> usize {
+        std::thread::sleep(Duration::from_millis(100));
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            thread.join().expect("brain probe thread");
+        }
+        self.connections.load(Ordering::SeqCst)
+    }
+}
+
+fn session_doctor(dir: &Path, brain: &BrainProbe, api_url: &str) -> Command {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join("bin");
+    std::fs::create_dir_all(&path).unwrap();
+    // `doctor` only looks the binary up on PATH; the stub is never executed.
+    let opencode = path.join("opencode");
+    std::fs::write(&opencode, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&opencode, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // The service file is faked as well: it is read before RORCH_API_URL is
+    // consulted, and the real one would drag a live server into the test.
+    let service_dir = dir.join(".local/state/opencode");
+    std::fs::create_dir_all(&service_dir).unwrap();
+    let service = service_dir.join("service.json");
+    std::fs::write(
+        &service,
+        format!("{{\"url\": {api_url:?}, \"password\": \"test\", \"pid\": 1}}"),
+    )
+    .unwrap();
+
+    let config = dir.join("config.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "[llm]\nvia = \"session\"\nbase_url = \"{}/v1\"\nmodel = \"\"\n\
+             [run]\nexecutor = \"session\"\ntask_timeout = 60\n",
+            brain.url
+        ),
+    )
+    .unwrap();
+
+    let mut cmd = rorch();
+    cmd.args(["doctor", "--deep"])
+        .current_dir(dir)
+        .env("HOME", dir)
+        .env("RORCH_CONFIG", &config)
+        .env("RORCH_STORE", dir.join("runs.sqlite"))
+        .env("RORCH_SERVICE", &service)
+        .env("RORCH_API_URL", api_url)
+        .env("PATH", &path)
+        .env_remove("OPENCODE_SESSION_ID")
+        .env_remove("RORCH_PARENT_SESSION")
+        .env_remove("RORCH_VIA")
+        .env_remove("RORCH_MODEL")
+        .env_remove("RORCH_BASE_URL")
+        .env_remove("RORCH_API_PASSWORD")
+        .env_remove("RORCH_TOP_LEVEL");
+    cmd
+}
+
+async fn session_doctor_api() -> MockServer {
+    let api = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(url_path("/api/session"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&api)
+        .await;
+    api
+}
+
+// A probe that never counts would make the zero-connection assertion vacuous.
+#[test]
+fn brain_probe_counts_a_connection() {
+    let mut brain = BrainProbe::start();
+    let addr = brain.url.trim_start_matches("http://").to_string();
+    std::net::TcpStream::connect(&addr).expect("connect to the brain probe");
+    assert_eq!(brain.accepted(), 1, "the brain probe missed a connection");
+}
+
+#[tokio::test]
+async fn doctor_with_session_brain_never_calls_http() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut brain = BrainProbe::start();
+    let api = session_doctor_api().await;
+
+    let out = session_doctor(dir.path(), &brain, &api.uri())
+        .env("OPENCODE_SESSION_ID", "ses_test")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(out.status.success(), "stdout: {stdout}\nstderr: {stderr}");
+    assert!(stdout.contains("brain   session ·"), "{stdout}");
+    for banned in ["Model auto not available", "HTTP 400", "unresolved"] {
+        assert!(!stdout.contains(banned), "{banned} in: {stdout}");
+        assert!(!stderr.contains(banned), "{banned} in: {stderr}");
+    }
+    assert_eq!(brain.accepted(), 0, "doctor talked to the brain endpoint");
+}
+
+#[tokio::test]
+async fn doctor_with_session_brain_names_the_missing_session_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut brain = BrainProbe::start();
+    let api = session_doctor_api().await;
+
+    let out = session_doctor(dir.path(), &brain, &api.uri())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(stderr.contains("OPENCODE_SESSION_ID"), "{stderr}");
+    assert_eq!(brain.accepted(), 0, "doctor talked to the brain endpoint");
+}
+
+// Observed on 2.5.0: `cd /tmp && rorch doctor` printed a relative `.local/share/rorch`
+// and created it in /tmp. The state dir must be resolved against `$HOME` (absolute),
+// doctor must stay read-only and it must never touch the CWD it was started from.
+#[tokio::test]
+async fn doctor_from_empty_cwd_creates_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let cwd = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let api = session_doctor_api().await;
+
+    // Everything doctor needs lives under HOME, never under the CWD.
+    let bin = home.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let opencode = bin.join("opencode");
+    std::fs::write(&opencode, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&opencode, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let service_dir = home.path().join(".local/state/opencode");
+    std::fs::create_dir_all(&service_dir).unwrap();
+    let service = service_dir.join("service.json");
+    std::fs::write(
+        &service,
+        format!(
+            "{{\"url\": {:?}, \"password\": \"test\", \"pid\": 1}}",
+            api.uri()
+        ),
+    )
+    .unwrap();
+
+    let config = home.path().join("config.toml");
+    std::fs::write(
+        &config,
+        "[llm]\nvia = \"session\"\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"\"\n\
+         [run]\nexecutor = \"session\"\ntask_timeout = 60\n",
+    )
+    .unwrap();
+
+    let out = rorch()
+        .args(["doctor"])
+        .current_dir(cwd.path())
+        .env("HOME", home.path())
+        .env("RORCH_CONFIG", &config)
+        .env("RORCH_SERVICE", &service)
+        .env("PATH", &bin)
+        .env("OPENCODE_SESSION_ID", "ses_test")
+        .env_remove("RORCH_STORE")
+        .env_remove("RORCH_BUS_DB")
+        .env_remove("RORCH_API_URL")
+        .env_remove("RORCH_BASE_URL")
+        .env_remove("RORCH_MODEL")
+        .env_remove("RORCH_VIA")
+        .env_remove("RORCH_API_PASSWORD")
+        .env_remove("RORCH_OPENCODE_BIN")
+        .env_remove("RORCH_PARENT_SESSION")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(out.status.success(), "stdout: {stdout}\nstderr: {stderr}");
+
+    let line = stdout
+        .lines()
+        .find(|line| line.starts_with("state   "))
+        .unwrap_or_else(|| panic!("doctor printed no state line: {stdout}"));
+    let state = Path::new(
+        line.split_whitespace()
+            .nth(1)
+            .unwrap_or_else(|| panic!("no path in the state line: {line}")),
+    );
+    assert!(state.is_absolute(), "state path is relative: {state:?}");
+    assert!(
+        state.starts_with(home.path()),
+        "state path {state:?} escapes $HOME {:?}",
+        home.path()
+    );
+    assert_eq!(
+        std::fs::read_dir(cwd.path()).unwrap().count(),
+        0,
+        "doctor left files in the working directory: {stdout}"
+    );
+}
+
+/// Every file under `root`, sorted, as paths relative to `root` (symlinks not followed).
+fn tree(root: &Path) -> Vec<std::path::PathBuf> {
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            out.push(path.strip_prefix(root).unwrap_or(&path).to_path_buf());
+            if path.is_dir() {
+                walk(root, &path, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, root, &mut out);
+    out.sort();
+    out
+}
+
+// A *relative* `$HOME` (e.g. `cd /tmp/x && HOME=relhome rorch doctor`) must never leak into
+// doctor's output as a relative path: the state dir is resolved absolute, and doctor stays
+// read-only, so nothing appears outside the relative home either way.
+#[tokio::test]
+async fn doctor_with_a_relative_home_reports_an_absolute_state_dir() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let cwd = tempfile::tempdir().unwrap();
+    let api = session_doctor_api().await;
+
+    // `home` is the absolute path of the directory the relative `$HOME=relhome` names.
+    let home = cwd.path().join("relhome");
+    std::fs::create_dir_all(&home).unwrap();
+
+    let bin = home.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let opencode = bin.join("opencode");
+    std::fs::write(&opencode, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&opencode, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let service_dir = home.join(".local/state/opencode");
+    std::fs::create_dir_all(&service_dir).unwrap();
+    let service = service_dir.join("service.json");
+    std::fs::write(
+        &service,
+        format!(
+            "{{\"url\": {:?}, \"password\": \"test\", \"pid\": 1}}",
+            api.uri()
+        ),
+    )
+    .unwrap();
+
+    let config_dir = home.join(".config/rorch");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    let config = config_dir.join("config.toml");
+    std::fs::write(
+        &config,
+        "[llm]\nvia = \"session\"\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"\"\n\
+         [run]\nexecutor = \"session\"\ntask_timeout = 60\n",
+    )
+    .unwrap();
+
+    let before = tree(&home);
+
+    let out = rorch()
+        .args(["doctor"])
+        .current_dir(cwd.path())
+        .env("HOME", "relhome")
+        .env("RORCH_CONFIG", &config)
+        .env("RORCH_SERVICE", &service)
+        .env("PATH", &bin)
+        .env("OPENCODE_SESSION_ID", "ses_test")
+        .env_remove("RORCH_STORE")
+        .env_remove("RORCH_BUS_DB")
+        .env_remove("RORCH_API_URL")
+        .env_remove("RORCH_BASE_URL")
+        .env_remove("RORCH_MODEL")
+        .env_remove("RORCH_VIA")
+        .env_remove("RORCH_API_PASSWORD")
+        .env_remove("RORCH_OPENCODE_BIN")
+        .env_remove("RORCH_PARENT_SESSION")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(
+        out.status.success(),
+        "doctor failed with a relative $HOME: stdout: {stdout}\nstderr: {stderr}"
+    );
+
+    let line = stdout
+        .lines()
+        .find(|line| line.starts_with("state   "))
+        .unwrap_or_else(|| panic!("doctor printed no state line: {stdout}"));
+    let state = line
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or_else(|| panic!("no path in the state line: {line}"));
+    assert!(
+        state.starts_with('/'),
+        "state path is not absolute: {state:?} (state line: {line:?})"
+    );
+    assert!(
+        Path::new(state).starts_with(&home),
+        "state path {state:?} does not resolve under the relative $HOME {home:?}"
+    );
+    assert!(
+        state.ends_with(".local/share/rorch"),
+        "state path {state:?} is not $HOME/.local/share/rorch"
+    );
+
+    // Read-only and self-contained: no new file anywhere, inside or outside the home.
+    assert_eq!(
+        tree(&home),
+        before,
+        "doctor created or removed files under the relative $HOME: {stdout}"
+    );
+    assert!(
+        !home.join(".local/share/rorch").exists(),
+        "doctor created the state dir: {stdout}"
+    );
+    let cwd_entries: Vec<_> = std::fs::read_dir(cwd.path())
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name())
+        .collect();
+    assert_eq!(
+        cwd_entries,
+        vec![std::ffi::OsString::from("relhome")],
+        "doctor created files next to the relative $HOME: {stdout}"
+    );
+}
+
+// --- doctor: RORCH_STORE resolution -----------------------------------------
+//
+// `state_dir_from` used to join *every* store path onto `$HOME`, so a relative
+// `RORCH_STORE` reported (and probed) a directory under `$HOME` while the ledger
+// was opened from the CWD — a store under the CWD was called unwritable, and a
+// plain file `$HOME/runs.sqlite` made doctor claim the state dir was not a
+// directory. Doctor must resolve a relative store against the CWD, derive the
+// ledger from that same directory, and stay silent about `$HOME`.
+
+/// A `doctor` whose only possible failure is the state/ledger path: a session
+/// brain (no model lookup over the wire), a reachable server, `opencode` on PATH.
+fn store_doctor(cwd: &Path, home: &Path, api_url: &str, store: &str) -> Command {
+    store_doctor_with(
+        Path::new(env!("CARGO_BIN_EXE_rorch")),
+        cwd,
+        home,
+        api_url,
+        store,
+    )
+}
+
+/// `store_doctor` with an explicit binary, so the one test that has to answer as
+/// an unprivileged caller can point at a copy the caller may execute.
+fn store_doctor_with(
+    binary: &Path,
+    cwd: &Path,
+    home: &Path,
+    api_url: &str,
+    store: &str,
+) -> Command {
+    use std::os::unix::fs::PermissionsExt;
+
+    let bin = home.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let opencode = bin.join("opencode");
+    std::fs::write(&opencode, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&opencode, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let service_dir = home.join(".local/state/opencode");
+    std::fs::create_dir_all(&service_dir).unwrap();
+    let service = service_dir.join("service.json");
+    std::fs::write(
+        &service,
+        format!("{{\"url\": {api_url:?}, \"password\": \"test\", \"pid\": 1}}"),
+    )
+    .unwrap();
+
+    let config = home.join("config.toml");
+    std::fs::write(
+        &config,
+        "[llm]\nvia = \"session\"\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"\"\n\
+         [run]\nexecutor = \"session\"\ntask_timeout = 60\n",
+    )
+    .unwrap();
+
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let mut cmd = Command::new(binary);
+    cmd.arg("doctor")
+        .current_dir(cwd)
+        .env("HOME", home)
+        .env("RORCH_CONFIG", &config)
+        .env("RORCH_STORE", store)
+        .env("RORCH_SERVICE", &service)
+        .env("RORCH_API_URL", api_url)
+        .env("PATH", &path)
+        .env_remove("OPENCODE_SESSION_ID")
+        .env_remove("RORCH_PARENT_SESSION")
+        .env_remove("RORCH_VIA")
+        .env_remove("RORCH_MODEL")
+        .env_remove("RORCH_BASE_URL")
+        .env_remove("RORCH_API_PASSWORD")
+        .env_remove("RORCH_TOP_LEVEL");
+    cmd
+}
+
+/// The path printed on the `state`/`ledger` line of doctor's output.
+fn printed_path<'a>(stdout: &'a str, prefix: &str) -> &'a str {
+    let line = stdout
+        .lines()
+        .find(|line| line.starts_with(prefix))
+        .unwrap_or_else(|| panic!("doctor printed no `{}` line: {stdout}", prefix.trim()));
+    line.split_whitespace()
+        .nth(1)
+        .unwrap_or_else(|| panic!("no path in the line {line:?}"))
+}
+
+#[tokio::test]
+async fn doctor_resolves_a_dot_relative_store_against_the_cwd() {
+    let root = tempfile::tempdir().unwrap();
+    let cwd = root.path().join("cwd");
+    std::fs::create_dir(&cwd).unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let api = session_doctor_api().await;
+
+    // A decoy under $HOME: nothing doctor prints may point at it.
+    std::fs::write(home.path().join("runs.sqlite"), b"decoy").unwrap();
+
+    let out = store_doctor(&cwd, home.path(), &api.uri().to_string(), "./runs.sqlite")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(
+        out.status.success(),
+        "doctor failed on a writable relative store: stdout: {stdout}\nstderr: {stderr}"
+    );
+
+    let cwd = std::fs::canonicalize(&cwd).unwrap();
+    let state = Path::new(printed_path(&stdout, "state   "));
+    assert_eq!(
+        state, cwd,
+        "`RORCH_STORE=./runs.sqlite` did not resolve to the CWD: {stdout}"
+    );
+    assert!(
+        !state.starts_with(std::fs::canonicalize(home.path()).unwrap()),
+        "the state dir leaked into $HOME: {stdout}"
+    );
+    let ledger = Path::new(printed_path(&stdout, "ledger  "));
+    assert_eq!(
+        ledger,
+        cwd.join("runs.sqlite"),
+        "the ledger is not derived from the state dir: {stdout}"
+    );
+}
+
+#[tokio::test]
+async fn doctor_does_not_mistake_a_file_in_home_for_the_state_dir() {
+    let root = tempfile::tempdir().unwrap();
+    let cwd = root.path().join("cwd");
+    std::fs::create_dir(&cwd).unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let api = session_doctor_api().await;
+
+    // `runs.sqlite` has no parent component: it is the CWD's file, never $HOME's.
+    std::fs::write(home.path().join("runs.sqlite"), b"not a directory").unwrap();
+
+    let out = store_doctor(&cwd, home.path(), &api.uri().to_string(), "runs.sqlite")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(
+        out.status.success(),
+        "doctor failed on `RORCH_STORE=runs.sqlite`: stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(
+        !stdout.contains("not a directory") && !stderr.contains("not a directory"),
+        "doctor called a plain relative store a non-directory: stdout: {stdout}\nstderr: {stderr}"
+    );
+
+    let cwd = std::fs::canonicalize(&cwd).unwrap();
+    assert_eq!(
+        Path::new(printed_path(&stdout, "state   ")),
+        cwd,
+        "`RORCH_STORE=runs.sqlite` did not resolve to the CWD: {stdout}"
+    );
+    assert_eq!(
+        Path::new(printed_path(&stdout, "ledger  ")),
+        cwd.join("runs.sqlite"),
+        "the ledger does not follow the state dir: {stdout}"
+    );
+}
+
+#[tokio::test]
+async fn doctor_fails_a_state_dir_the_caller_cannot_write() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // Root may write anywhere, so `access(W_OK)` cannot be exercised as root.
+    // SAFETY: `geteuid` has no arguments and no preconditions.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let state_dir = root.path().join("state");
+    std::fs::create_dir(&state_dir).unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let api = session_doctor_api().await;
+
+    std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let store = state_dir.join("runs.sqlite");
+    let out = store_doctor(
+        root.path(),
+        home.path(),
+        &api.uri().to_string(),
+        &store.to_string_lossy(),
+    )
+    .output()
+    .unwrap();
+    std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "a caller-owned 0555 state dir passed doctor: stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(
+        stdout.contains("not writable"),
+        "doctor printed no not-writable state line: {stdout}"
+    );
+    assert!(
+        stderr.contains("not writable") && stderr.contains("doctor found 1 problem(s)"),
+        "the not-writable dir is not the one reported problem: {stderr}"
+    );
+}
+
+/// The bug the old probe hid: `Permissions::readonly()` only reads the owner
+/// write bit, so a root-owned 0755 state dir was "writable" to `enigma` and the
+/// run died on the first `Store::open`. A caller-owned 0555 directory cannot
+/// show that difference — there the owner bit already answers "not writable" —
+/// so the fixture is a directory the caller may read but not write while it is
+/// **not** the caller's own: `/` (root:root 0755) reached via
+/// `RORCH_STORE=/runs.sqlite`.
+#[tokio::test]
+async fn doctor_rejects_a_root_owned_0755_state_dir_for_an_unprivileged_caller() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let cwd = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let api = session_doctor_api().await;
+    let store = "/runs.sqlite";
+
+    // SAFETY: `geteuid` takes no argument and has no preconditions.
+    let mut cmd = if unsafe { libc::geteuid() } == 0 {
+        // Root ignores ownership bits, so `access(W_OK)` answers "yes" and this
+        // assertion would be vacuous. Probe as `nobody` instead of returning
+        // early: a root CI image still has to fail if the mode-bit check comes
+        // back.
+        use std::os::unix::process::CommandExt;
+
+        let bin = home.path().join("bin/rorch-as-nobody");
+        std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        std::fs::copy(env!("CARGO_BIN_EXE_rorch"), &bin).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // `tempfile` hands out 0700; `nobody` has to reach the config, the fake
+        // `service.json` and the binary underneath it.
+        std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut cmd = store_doctor_with(
+            &bin,
+            home.path(),
+            home.path(),
+            &api.uri().to_string(),
+            store,
+        );
+        cmd.uid(65534).gid(65534);
+        cmd
+    } else {
+        store_doctor(cwd.path(), home.path(), &api.uri().to_string(), store)
+    };
+
+    let out = cmd.output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "doctor blessed a root-owned 0755 state dir: stdout: {stdout}\nstderr: {stderr}"
+    );
+    // The message, not only the exit code: `Permissions::readonly()` reads the
+    // owner bit of `/` and finds it set, so a passing run has to name `/` as
+    // the directory the kernel refused.
+    assert!(
+        stdout.contains("state dir / not writable"),
+        "doctor did not report `/` as a not-writable state dir: {stdout}"
+    );
+    assert!(
+        stderr.contains("not writable"),
+        "the failure was not the writability probe: {stderr}"
+    );
 }

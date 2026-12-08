@@ -1,0 +1,4 @@
+bin.name = "rorch"
+args = ["run", "no verify with strict", "--plan", "/tmp/opencode/smoke.plan.json", "--no-verify", "--strict"]
+status.code = 2
+fs.sandbox = true
