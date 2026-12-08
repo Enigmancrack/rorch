@@ -96,6 +96,9 @@ risks with `file:line`).
 |---|---|
 | `run <goal> -a <criterion>` | plan → parallel dispatch → synthesize → verify |
 | `run ... --no-brain` | outage mode: no LLM plan or verify, one local `coder` task, acceptance printed for the operator |
+| `run ... --plan <PATH>` | dispatch a `model::Plan` JSON file instead of asking the brain to plan; validated by the same checks a brain plan goes through |
+| `run ... --dry-run` | print the plan (brain or `--plan`) and exit `0` — no session, no dispatch, no stored run |
+| `run ... --no-verify` | skip the verify call: verdict `unverified`, acceptance left to the operator; `--strict` refuses the combination |
 | `audit <path>` | structure + build/test/lint + risks, three fixed tasks |
 | `resume <thread-id>` | continue a stored run, skipping finished workers |
 | `status` / `logs` / `explain` | stored runs, event log, effective configuration |
@@ -131,6 +134,43 @@ and cycles). An invalid plan gets one repair request; if it is still invalid, ro
 `planning degraded` and continues with the same local `coder` fallback.
 `rorch run --no-brain` skips every LLM call up front and uses the same local plan, which is
 the intended mode while the brain endpoint is down.
+
+### Plan from a file
+
+`run --plan <PATH>` dispatches a plan you already have instead of paying a planning call. The
+file is a JSON object matching `model::Plan`: a `tasks` array whose entries carry `id`, `role`
+and `brief`, plus an optional `depends_on` (and the rarely used `kind` / `reply_to`).
+
+```json
+{"tasks":[{"id":"t1","role":"researcher","brief":"Read src/api.rs and list every retry path with file:line. Do not modify any file.","depends_on":[]}]}
+```
+
+The file goes through the same validation as a brain plan before anything is created: a
+non-empty plan, unique IDs, known roles, dependency references that exist, no cycles, and at
+most `[run] max_tasks` tasks. An invalid file exits `2` with the concrete violation — a missing
+ID, an unknown dependency, a cycle, too many tasks — and never falls back to a local plan or a
+brain repair call. A valid one records `plan: file <path>` and skips the plan call entirely;
+verification still asks the brain unless `--no-verify` is given.
+
+```bash
+rorch run "smoke: plan file" -a "one row per task with evidence" --plan plan.json --stream
+rorch run "smoke: plan file" -a "…" --plan plan.json --no-brain  # no LLM call at all: unverified
+```
+
+`--dry-run` runs the planning phase only — the `--plan` file, or the brain — prints the plan
+(`id`, `role`, `depends_on` and the first line of the brief; `--json` emits the `run --json`
+schema with `"dry_run": true` and the planned tasks) and exits `0` before any session, dispatch
+or stored run exists. Use it to inspect what would be dispatched without spending workers on
+it. `--dry-run --no-brain` without `--plan` is a usage error (exit `2`): there is nothing to
+plan.
+
+`--no-verify` skips the verify call, so the run ends with verdict `unverified`, a `WARN` on
+stderr and the acceptance criteria left for you to check — the same shape as a verification
+outage. It is the honest "I will judge this myself" switch, not a pass. The `WARN` names the
+reason, so the two cases stay distinguishable: `verification skipped by --no-verify` for the
+flag, `brain unavailable` only for a real outage. `--strict` demands a verdict, so `--strict
+--no-verify` is refused as contradictory (exit `2`), a contract held by the
+`strict_no_verify_exits_2` test in `tests/cli.rs`.
 
 ### JSON output and usage
 

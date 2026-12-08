@@ -1,0 +1,1 @@
+{"tasks":[{"id":"t1","role":"researcher","brief":"Read /home/enigma/rorch/README.md and report the three slowest commands in one table. Do not modify any file.","depends_on":[]}]}

@@ -1,0 +1,4 @@
+bin.name = "rorch"
+args = ["run", "dry run without a plan", "--dry-run", "--no-brain"]
+status.code = 2
+fs.sandbox = true

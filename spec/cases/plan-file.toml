@@ -1,0 +1,5 @@
+bin.name = "rorch"
+args = ["run", "smoke: plan file", "-a", "table of three commands with evidence lines", "--plan", "plan.json", "--dry-run"]
+status.code = 0
+fs.sandbox = true
+fs.base = "fixtures/plan-file"

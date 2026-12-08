@@ -1,0 +1,5 @@
+error: the argument '--no-verify' cannot be used with '--strict'
+
+Usage: rorch run --plan <PATH> --no-verify <GOAL>
+
+For more information, try '--help'.

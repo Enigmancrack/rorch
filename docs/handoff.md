@@ -5,8 +5,11 @@ State of the project for whoever (agent or human) continues next. Companion to
 
 ## Current state
 
-- **Version:** 2.5.0 released as a **Linux** release: tag `v2.5.0`, Linux archives for
-  x86_64-gnu, x86_64-musl and aarch64-gnu, each with a sha256 plus a combined `SHA256SUMS`.
+- **Version:** 2.6.0 in the tree, not tagged yet. `v2.5.0` is the last release: a **Linux**
+  release with tag `v2.5.0`, Linux archives for x86_64-gnu, x86_64-musl and aarch64-gnu, each
+  with a sha256 plus a combined `SHA256SUMS`. 2.6.0 adds `run --plan/--dry-run/--no-verify` and
+  fixes `rorch doctor` for `[llm] via = "session"`; commit, tag and publish only after the gate
+  below passes.
   The same program shipped as `v2.4.2` and `v2.4.3`, but those tags published only the two
   x86_64 archives: their aarch64 job died on the release runner's emulator (first a virtual
   `qemu-user-static` package, then a missing foreign glibc loader). 2.4.4 replaces the emulator
@@ -14,10 +17,15 @@ State of the project for whoever (agent or human) continues next. Companion to
   macOS is not part of this release, see the macOS gate below.
 - **Language:** Rust only, no runtime inside the crate besides a running OpenCode server and
   an OpenAI-compatible brain endpoint.
-- **Code gate (Linux, 2026-12-07):** `cargo fmt --check`, `cargo clippy --all-targets -- -D
-  warnings`, `cargo test --all-targets` (99 tests), `rust-anything spec check .` (6/6 cases) and
-  `rustup run 1.89.0 cargo check --all-targets` all pass on the 2.5.0 tree plus the planning and
-  run-recovery hardening.
+- **Code gate (Linux, 2026-12-08):** `cargo fmt --check`, `cargo clippy --all-targets -- -D
+  warnings`, `cargo test --all-targets`, `rust-anything spec check .` (6/6 cases) and
+  `rustup run 1.89.0 cargo check --all-targets` all pass on the 2.6.0 tree.
+- **Doctor and `via`:** `rorch doctor` follows the configured brain. With `via = "http"` it
+  resolves the model and `--deep` preflights the endpoint; with `via = "session"` it never sends
+  a brain request — it prints `brain   session · …` and `--deep` only checks that
+  `OPENCODE_SESSION_ID` is set (missing names the variable and exits 1). The
+  `doctor_with_session_brain_*` tests in `tests/cli.rs` drive the binary against a listener that
+  counts accepted connections and require zero.
 - **Subagent cards:** `[subagent] link_parent` (default `true`) posts a `<background-result
   kind="subagent" … state="running">` synthetic card into the parent session after
   `create_session`, `resume: false` so no model call is paid; a 404/older server only warns.
@@ -56,7 +64,7 @@ State of the project for whoever (agent or human) continues next. Companion to
 ```bash
 cargo test                        # offline
 cargo build --release
-./target/release/rorch --version  # rorch 2.5.0
+./target/release/rorch --version  # rorch 2.6.0
 ./target/release/rorch graph      # no server needed
 ./target/release/rorch explain    # needs a config, no server needed
 ```
@@ -148,6 +156,7 @@ viewer gave the prototype, and they need no extra process.
 | worker hangs past its deadline | `src/executors.rs` (timeout path), `[run] task_timeout` |
 | `rorch resume` re-runs finished work | `src/store.rs` (`load_run`, `task_rows`) |
 | wrong model used | `src/brain.rs` (`resolve_model`, cache), `rorch models` |
+| `doctor --deep` fails with `Model auto not available` / `HTTP 400` although runs work | cause: `[llm] via = "session"` still sent an HTTP model resolve plus brain preflight → fix: 2.6.0 sends no request in session mode, prints one `brain   session · …` line and `--deep` only checks `OPENCODE_SESSION_ID` (`src/cli.rs`, `doctor`) |
 | bus question never answered | `src/engine.rs` (relay), `src/bus.rs` (mark/find) |
 | child sessions pile up | `[run] keep_children`, `rorch prune`, `retention_days` |
 | run refuses to start with `--strict` | `rorch explain` (repairs list), `src/config.rs` (`clamp_report`) |

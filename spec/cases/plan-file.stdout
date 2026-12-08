@@ -1,0 +1,5 @@
+[..]PLAN (dry run)[..]1 task(s)
+  thread: [..]
+  id             role        depends_on     brief
+  t1             researcher  -              Read /home/enigma/rorch/README.md and report the three slowest commands in one table. Do not modify any file.
+  nothing was created, dispatched or stored.

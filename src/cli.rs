@@ -13,9 +13,9 @@ use crate::api::Api;
 use crate::brain::{self, Brain, HttpBrain};
 use crate::bus::Bus;
 use crate::config::{self, Config};
-use crate::engine::Engine;
+use crate::engine::{self, Engine};
 use crate::executors::{LiveSessions, RealWorker};
-use crate::model::RunState;
+use crate::model::{RunState, Task};
 use crate::store::{Store, Usage};
 
 #[derive(Parser)]
@@ -76,6 +76,15 @@ enum Command {
         /// Skip every brain call: local one-task plan, verification left to the operator.
         #[arg(long = "no-brain")]
         no_brain: bool,
+        /// Dispatch a plan from a JSON file instead of asking the brain to plan.
+        #[arg(long, value_name = "PATH")]
+        plan: Option<PathBuf>,
+        /// Print the plan and exit without creating a session, dispatching or storing a run.
+        #[arg(long = "dry-run")]
+        dry_run: bool,
+        /// Skip the verify call: the run ends unverified and acceptance stays with the operator.
+        #[arg(long = "no-verify", conflicts_with = "strict")]
+        no_verify: bool,
         /// Refuse to run on a config rorch had to repair, and on an unverified verdict.
         #[arg(long)]
         strict: bool,
@@ -242,6 +251,9 @@ pub async fn main() -> Result<()> {
             stream,
             json_out,
             no_brain,
+            plan,
+            dry_run,
+            no_verify,
             strict,
         } => {
             let mut cfg = Config::load();
@@ -255,7 +267,8 @@ pub async fn main() -> Result<()> {
                 cfg.via = via.to_ascii_lowercase();
             }
             run_command(
-                goal, acceptance, thread_id, cfg, stream, json_out, false, no_brain, strict,
+                goal, acceptance, thread_id, cfg, stream, json_out, false, no_brain, strict, plan,
+                dry_run, no_verify,
             )
             .await
         }
@@ -297,7 +310,8 @@ pub async fn main() -> Result<()> {
                 acceptance
             };
             run_command(
-                goal, criteria, tid, cfg, !no_stream, json_out, false, false, strict,
+                goal, criteria, tid, cfg, !no_stream, json_out, false, false, strict, None, false,
+                false,
             )
             .await
         }
@@ -311,6 +325,9 @@ pub async fn main() -> Result<()> {
                 true,
                 false,
                 true,
+                false,
+                false,
+                None,
                 false,
                 false,
             )
@@ -362,6 +379,9 @@ async fn run_command(
     resume: bool,
     no_brain: bool,
     strict: bool,
+    plan: Option<PathBuf>,
+    dry_run: bool,
+    no_verify: bool,
 ) -> Result<()> {
     if strict && !cfg.problems.is_empty() {
         bail!(
@@ -374,12 +394,42 @@ async fn run_command(
     } else {
         thread_id
     };
+    let mut cfg = cfg;
+    // Without a brain there is no repair round: one round is the whole budget.
+    if no_brain {
+        cfg.max_rounds = 1;
+    }
+    if dry_run && no_brain && plan.is_none() {
+        usage_exit("nothing to plan: no brain and no --plan");
+    }
+    // A `--plan` file is validated through the same checks a brain plan goes
+    // through, before anything is created; an invalid plan is a usage error.
+    let plan_file = plan.map(
+        |path| match engine::load_plan_file(&path, cfg.max_tasks, &goal) {
+            Ok(plan) => plan,
+            Err(err) => usage_exit(&format!("--plan {}: {err:#}", path.display())),
+        },
+    );
+    // A dry run stops after the planning phase: no session, no store row, no dispatch.
+    if dry_run {
+        if let Some(plan_file) = &plan_file {
+            report_plan(&thread_id, &plan_file.tasks, json_out);
+            return Ok(());
+        }
+        let api = Arc::new(Api::new(&cfg)?);
+        let brain = brain::make_brain(&cfg, api).await?;
+        let draft = engine::draft_plan(&cfg, brain.as_ref(), &goal, &acceptance, &[], None).await;
+        for note in &draft.notes {
+            eprintln!("[rorch] {}", note.console());
+        }
+        report_plan(&thread_id, &draft.tasks, json_out);
+        return Ok(());
+    }
     let api = Arc::new(Api::new(&cfg)?);
     // Started from a plain shell there is no parent chat session: without one the workers are
     // top-level sessions (no sub-agent nesting, nothing for `link_parent` to notify) and a
     // session-brain has no session to run in. Give the run its own session and parent everything
     // to it.
-    let mut cfg = cfg;
     if cfg.parent_session().is_empty() {
         let title = format!("rorch: run {thread_id}");
         match api
@@ -421,6 +471,15 @@ async fn run_command(
         live,
         stream,
     );
+    let engine = match plan_file {
+        Some(plan_file) => engine.with_plan_file(plan_file),
+        None => engine,
+    };
+    let engine = if no_verify {
+        engine.without_verify()
+    } else {
+        engine
+    };
 
     if !json_out {
         banner(&cfg, brain.as_ref(), &thread_id, resume);
@@ -435,7 +494,7 @@ async fn run_command(
         print_result(&state);
     }
     if state.verdict.as_deref() == Some("unverified") {
-        warn_unverified(&state);
+        warn_unverified(&state, no_verify);
         if strict || !state.any_task_completed() {
             bail!(
                 "verification was unavailable; see `rorch logs {}`",
@@ -490,13 +549,17 @@ fn spawn_cancel_watcher(cancel: tokio_util::sync::CancellationToken) {
 
 /// An unverified run is not a pass: say so on stderr and hand the operator the
 /// acceptance criteria to run, whatever the exit code says.
-fn warn_unverified(state: &RunState) {
-    eprintln!(
-        "{}",
-        "WARN verification did not run (brain unavailable): this run is NOT verified."
-            .yellow()
-            .bold()
-    );
+///
+/// The reason matters: with `--no-verify` the brain was fine and verification was
+/// deliberately skipped, so blaming the brain would send the operator debugging a
+/// healthy endpoint.
+fn warn_unverified(state: &RunState, no_verify: bool) {
+    let reason = if no_verify {
+        "WARN verification skipped by --no-verify: acceptance is left to the operator."
+    } else {
+        "WARN verification did not run (brain unavailable); acceptance is left to the operator."
+    };
+    eprintln!("{}", reason.yellow().bold());
     let completed = state
         .results_for_round(state.round)
         .iter()
@@ -586,6 +649,68 @@ fn print_json(state: &RunState, usage: Usage) {
         "{}",
         serde_json::to_string_pretty(&payload).unwrap_or_default()
     );
+}
+
+/// `--dry-run` output: the plan the run would dispatch, without a session or a store row.
+/// `--json` keeps the `run --json` schema and adds `"dry_run": true`; the planned tasks
+/// replace the result array.
+fn report_plan(thread_id: &str, tasks: &[Task], json_out: bool) {
+    if json_out {
+        let planned: Vec<_> = tasks
+            .iter()
+            .map(|task| {
+                serde_json::json!({
+                    "id": task.id,
+                    "role": task.role,
+                    "brief": task.brief,
+                    "depends_on": task.depends_on,
+                })
+            })
+            .collect();
+        let payload = serde_json::json!({
+            "schema_version": 1,
+            "thread_id": thread_id,
+            "dry_run": true,
+            "verdict": serde_json::Value::Null,
+            "rounds": 0,
+            "synthesis": "",
+            "usage": Usage::default(),
+            "tasks": planned,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).unwrap_or_default()
+        );
+        return;
+    }
+    println!("{} · {} task(s)", "PLAN (dry run)".bold(), tasks.len());
+    println!("  thread: {thread_id}");
+    println!("  {:<14} {:<11} {:<14} brief", "id", "role", "depends_on");
+    for task in tasks {
+        let depends = if task.depends_on.is_empty() {
+            "-".to_string()
+        } else {
+            task.depends_on.join(",")
+        };
+        let brief = task
+            .brief
+            .lines()
+            .find(|line| !line.trim().is_empty())
+            .unwrap_or("")
+            .trim();
+        let brief: String = brief.chars().take(110).collect();
+        println!(
+            "  {:<14} {:<11} {:<14} {brief}",
+            task.id, task.role, depends
+        );
+    }
+    println!("  nothing was created, dispatched or stored.");
+}
+
+/// Bad usage discovered after clap has parsed: same wording style as clap, exit 2.
+fn usage_exit(message: &str) -> ! {
+    eprintln!("error: {message}");
+    std::process::exit(2)
 }
 
 async fn graph(run: Option<String>) -> Result<()> {
@@ -823,6 +948,12 @@ async fn doctor(deep: bool) -> Result<()> {
     // Every check adds a line; any `fail` makes the command exit non-zero so
     // `doctor` can gate scripts and CI instead of only looking healthy.
     let mut failures: Vec<String> = Vec::new();
+    // `via = "session"` runs the brain as a child of the calling chat session and
+    // never talks to `[llm] base_url`. Doctor has to respect that: resolving the
+    // model or preflighting the endpoint here would send HTTP the run itself
+    // never sends (and `model = ""` means "the session's own model", which no
+    // /v1/models lookup can answer).
+    let session_brain = cfg.via == "session";
 
     println!(
         "config  {} {}",
@@ -837,7 +968,20 @@ async fn doctor(deep: bool) -> Result<()> {
         println!("        fail  {problem}");
         failures.push(problem.clone());
     }
-    println!("brain   {} · {}", cfg.via, cfg.model);
+    if session_brain {
+        let model = cfg.model.trim();
+        println!(
+            "brain   session · {} · agent {}",
+            if model.is_empty() || model == "auto" {
+                "this session's model"
+            } else {
+                model
+            },
+            cfg.brain_agent
+        );
+    } else {
+        println!("brain   {} · {}", cfg.via, cfg.model);
+    }
     println!(
         "workers {} (timeout {} s, parallel {})",
         cfg.executor, cfg.task_timeout, cfg.max_parallel
@@ -878,12 +1022,19 @@ async fn doctor(deep: bool) -> Result<()> {
         }
     }
 
-    let model = brain::resolve_model(&cfg).await;
-    println!("model   {} ({})", model.0, model.1);
+    // Only the HTTP brain resolves a model over the wire; the session brain runs
+    // on the calling session's model, so there is nothing to look up.
+    if !session_brain {
+        let model = brain::resolve_model(&cfg).await;
+        println!("model   {} ({})", model.0, model.1);
+    }
 
-    let dir = std::path::PathBuf::from(config::data_dir());
+    let dir = state_dir();
     match writable_dir(&dir) {
-        Ok(()) => println!("state   {} writable", dir.display()),
+        Ok(Some(true)) => println!("state   {} writable", dir.display()),
+        // Absent state is normal before the first `run`; `doctor` stays read-only.
+        Ok(Some(false)) => unreachable!("a non-writable dir is reported as an error"),
+        Ok(None) => println!("state   {} missing", dir.display()),
         Err(err) => {
             let message = format!("state dir {} not writable: {err}", dir.display());
             println!("state   fail  {message}");
@@ -891,7 +1042,13 @@ async fn doctor(deep: bool) -> Result<()> {
         }
     }
 
+    // Derive the ledger from the same resolved directory the `state` line used,
+    // so the two lines cannot disagree about where the store lives.
     let store = config::store_path();
+    let store = match store.file_name() {
+        Some(name) => dir.join(name),
+        None => store,
+    };
     let ledger = if store.exists() {
         match Store::open(&store).await {
             Ok(opened) => match opened.list_runs(1).await {
@@ -934,16 +1091,31 @@ async fn doctor(deep: bool) -> Result<()> {
     println!("mcpfs   binary {mcpfs_binary}");
 
     if deep {
-        let http = HttpBrain::new(&cfg).await?;
-        match http.preflight().await {
-            Ok(latency) => println!(
-                "deep    ok · {} ms · model {}",
-                latency.as_millis(),
-                http.model()
-            ),
-            Err(err) => {
-                println!("deep    fail  {err}");
-                failures.push(format!("deep preflight failed: {err}"));
+        if session_brain {
+            // The session brain needs a chat session to be a child of; that is the
+            // whole preflight. No request leaves the machine.
+            let parent = cfg.parent_session();
+            if parent.is_empty() {
+                let message = "OPENCODE_SESSION_ID is not set: via = \"session\" needs a chat \
+                               session to run the brain in (export it, or set via = \"http\")"
+                    .to_string();
+                println!("deep    fail  {message}");
+                failures.push(message);
+            } else {
+                println!("deep    ok · session {parent} (no HTTP preflight)");
+            }
+        } else {
+            let http = HttpBrain::new(&cfg).await?;
+            match http.preflight().await {
+                Ok(latency) => println!(
+                    "deep    ok · {} ms · model {}",
+                    latency.as_millis(),
+                    http.model()
+                ),
+                Err(err) => {
+                    println!("deep    fail  {err}");
+                    failures.push(format!("deep preflight failed: {err}"));
+                }
             }
         }
     }
@@ -966,11 +1138,102 @@ fn which(binary: &str) -> Option<std::path::PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
-fn writable_dir(dir: &std::path::Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir)?;
-    let probe = dir.join(".rorch-doctor-write");
-    std::fs::write(&probe, b"ok")?;
-    std::fs::remove_file(probe)
+/// The state dir, absolute whenever the process can name its CWD:
+/// `RORCH_STORE`'s parent when set, otherwise `$HOME/.local/share/rorch`.
+/// A relative `RORCH_STORE` keeps the base `config::store_path` uses — the CWD —
+/// so `doctor` inspects the directory the run will actually write to.
+fn state_dir() -> std::path::PathBuf {
+    state_dir_from(
+        std::env::var_os("RORCH_STORE").map(std::path::PathBuf::from),
+        std::env::var_os("HOME").map(std::path::PathBuf::from),
+    )
+}
+
+/// Pure core of [`state_dir`]. The two branches have different bases on purpose:
+/// a relative store parent is CWD-relative (that is what the store itself is),
+/// while `$HOME` is empty or relative in containers and `env -i` shells, so it is
+/// only made absolute *after* joining `data_dir` — probing it against the CWD
+/// first is what produced a `.local/share/rorch` in the caller's directory.
+///
+/// `std::path::absolute` does no filesystem access. Its fallback (a deleted CWD)
+/// returns the path unchanged, so the result is absolute only when the CWD itself
+/// is resolvable.
+fn state_dir_from(
+    store: Option<std::path::PathBuf>,
+    home: Option<std::path::PathBuf>,
+) -> std::path::PathBuf {
+    let home = home
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(config::home);
+    let absolute = |path: std::path::PathBuf| {
+        if path.is_absolute() {
+            path
+        } else {
+            std::path::absolute(&path).unwrap_or(path)
+        }
+    };
+    match store.filter(|path| !path.as_os_str().is_empty()) {
+        Some(store) => {
+            let parent = match store.parent() {
+                // No parent at all (a root path): the store *is* the directory base.
+                None => store,
+                // `runs.sqlite` has an empty parent, which means the CWD.
+                Some(dir) if dir.as_os_str().is_empty() => std::path::PathBuf::from("."),
+                Some(dir) => dir.to_path_buf(),
+            };
+            absolute(parent)
+        }
+        None => absolute(home.join(config::data_dir())),
+    }
+}
+
+/// Read-only check: `Some(true)` when the directory exists and the caller may
+/// write to it, `Some(false)` when it exists but cannot take state, `None` when
+/// it is missing (including a directory that vanished between the `metadata` and
+/// the probe). `doctor` never creates anything here — the first `run` owns that.
+fn writable_dir(dir: &std::path::Path) -> std::io::Result<Option<bool>> {
+    let meta = match std::fs::metadata(dir) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    if !meta.is_dir() {
+        return Err(std::io::Error::other(format!(
+            "{} exists but is not a directory",
+            dir.display()
+        )));
+    }
+    match dir_writable(dir)? {
+        Some(true) => Ok(Some(true)),
+        Some(false) => Err(std::io::Error::other("directory is not writable")),
+        // The directory went away between `stat` and the probe: still missing.
+        None => Ok(None),
+    }
+}
+
+/// Whether the calling process may write into `dir`, per `access(2)` with
+/// `W_OK`. `Permissions::readonly()` only reads the owner write bit, so a
+/// root-owned 0755 state dir looked writable to an unprivileged caller; the
+/// kernel answers for the real credentials instead. `None` means the probe found
+/// no such path (it disappeared after the caller's `metadata`).
+fn dir_writable(dir: &std::path::Path) -> std::io::Result<Option<bool>> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let raw = std::ffi::CString::new(dir.as_os_str().as_bytes())
+        .map_err(|err| std::io::Error::other(format!("path is not usable: {err}")))?;
+    // SAFETY: `raw` is a non-null, NUL-terminated C string borrowed from `dir`,
+    // which outlives this call; `access(2)` only reads it and takes no fd, so no
+    // ownership or close is involved.
+    let ok = unsafe { libc::access(raw.as_ptr(), libc::W_OK) } == 0;
+    if ok {
+        return Ok(Some(true));
+    }
+    let err = std::io::Error::last_os_error();
+    match err.kind() {
+        std::io::ErrorKind::PermissionDenied => Ok(Some(false)),
+        std::io::ErrorKind::NotFound => Ok(None),
+        _ => Err(err),
+    }
 }
 
 async fn models(probe_all: bool) -> Result<()> {
@@ -1170,6 +1433,96 @@ mod tests {
     use serde_json::json;
     use wiremock::matchers::{method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[test]
+    fn state_dir_is_absolute_even_with_a_relative_home() {
+        let dir = state_dir_from(None, Some(PathBuf::from("relative-home")));
+        assert!(dir.is_absolute(), "state dir stayed relative: {dir:?}");
+        assert!(
+            dir.ends_with("relative-home/.local/share/rorch"),
+            "unexpected state dir: {dir:?}"
+        );
+    }
+
+    #[test]
+    fn state_dir_falls_back_to_the_passwd_home_when_home_is_empty() {
+        let dir = state_dir_from(None, Some(PathBuf::from("")));
+        assert!(dir.is_absolute(), "state dir stayed relative: {dir:?}");
+        assert!(
+            dir.ends_with(".local/share/rorch"),
+            "unexpected state dir: {dir:?}"
+        );
+    }
+
+    #[test]
+    fn state_dir_uses_the_store_parent() {
+        let dir = state_dir_from(
+            Some(PathBuf::from("/srv/rorch/state/runs.sqlite")),
+            Some(PathBuf::from("/home/tester")),
+        );
+        assert_eq!(dir, PathBuf::from("/srv/rorch/state"));
+    }
+
+    #[test]
+    fn state_dir_resolves_a_relative_store_against_the_cwd_not_home() {
+        let cwd = std::path::absolute(".").unwrap();
+        for store in ["runs.sqlite", "./runs.sqlite"] {
+            let dir = state_dir_from(
+                Some(PathBuf::from(store)),
+                Some(PathBuf::from("/home/tester")),
+            );
+            assert_eq!(dir, cwd, "{store} must resolve against the CWD: {dir:?}");
+            assert!(
+                !dir.starts_with("/home/tester"),
+                "{store} leaked into $HOME: {dir:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn state_dir_treats_an_empty_store_as_unset() {
+        // `config::store_path` filters an empty `RORCH_STORE`, so `doctor` must too.
+        let dir = state_dir_from(Some(PathBuf::from("")), Some(PathBuf::from("/home/tester")));
+        assert_eq!(dir, PathBuf::from("/home/tester/.local/share/rorch"));
+    }
+
+    #[test]
+    fn writable_dir_keeps_missing_distinct_from_unusable() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(writable_dir(&tmp.path().join("absent")).unwrap(), None);
+        assert_eq!(writable_dir(tmp.path()).unwrap(), Some(true));
+        let file = tmp.path().join("plain-file");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(writable_dir(&file).is_err(), "a file is not a state dir");
+    }
+
+    #[test]
+    fn writable_dir_reports_a_vanished_directory_as_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("vanishing");
+        std::fs::create_dir(&dir).unwrap();
+        // The `metadata` in `writable_dir` succeeds, then the probe hits ENOENT.
+        std::fs::remove_dir(&dir).unwrap();
+        assert_eq!(writable_dir(&dir).unwrap(), None);
+        assert_eq!(dir_writable(&dir).unwrap(), None);
+    }
+
+    #[test]
+    fn writable_dir_rejects_a_directory_the_caller_cannot_write() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Root may write anywhere, so `access(W_OK)` cannot be exercised as root.
+        // SAFETY: `geteuid` has no arguments and no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("read-only");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let err = writable_dir(&dir).expect_err("0555 must not report writable");
+        assert_eq!(err.kind(), std::io::ErrorKind::Other);
+    }
 
     #[tokio::test]
     async fn prune_children_deletes_only_old_rorch_sessions() {
