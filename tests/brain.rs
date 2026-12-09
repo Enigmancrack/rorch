@@ -7,6 +7,7 @@ use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 use rorch::brain::{Brain, ErrorClass, HttpBrain, classify_status};
 use rorch::config::Config;
+use rorch::model::{FailKind, Verdict};
 
 struct ByModel;
 
@@ -68,6 +69,42 @@ async fn a_fatal_status_on_the_primary_still_tries_the_fallback() {
         .await
         .unwrap();
     assert!(reply.text.contains("backup"), "{:?}", reply.text);
+}
+
+// Verification JSON written before per-criterion judgement existed must stay
+// readable: no criteria means the old behaviour, a fail is missing work and a
+// targeted retry round is allowed. Criteria that are all met must not.
+#[test]
+fn old_verification_json_without_criteria_is_a_work_fail() {
+    let old: Verdict =
+        serde_json::from_str(r#"{"verdict":"fail","issues":["quote the path"]}"#).unwrap();
+    assert!(old.criteria.is_empty(), "no criteria in the old payload");
+    assert_eq!(
+        old.fail_kind(),
+        Some(FailKind::Work),
+        "an old fail without criteria is missing work, not a report objection"
+    );
+
+    let current: Verdict = serde_json::from_str(
+        r#"{"verdict":"fail","criteria":[{"text":"it works","met":true,"evidence":"t1: exit 0"}],"issues":["quote the path"]}"#,
+    )
+    .unwrap();
+    assert_eq!(current.criteria.len(), 1);
+    assert_eq!(
+        current.fail_kind(),
+        Some(FailKind::Report),
+        "every criterion met and still fail is a report objection"
+    );
+
+    let unmet: Verdict = serde_json::from_str(
+        r#"{"verdict":"fail","criteria":[{"text":"it works","met":false,"evidence":"no output"}],"issues":["no evidence"]}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        unmet.fail_kind(),
+        Some(FailKind::Work),
+        "at least one unmet criterion is missing work"
+    );
 }
 
 #[test]

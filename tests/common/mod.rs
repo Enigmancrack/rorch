@@ -87,6 +87,78 @@ impl Brain for StubBrain {
     }
 }
 
+/// One queued answer to `Check the deliverable`: the verdict plus the single
+/// objection the verifier reports. `("pass", "")` is a clean pass.
+pub type Step = (&'static str, &'static str);
+
+/// A brain driven by a script instead of a model: an initial plan, the plan to
+/// use once the prompt carries the "WORK ALREADY COMPLETED" block, and a queue
+/// of verification steps. Every prompt is recorded, so a test can assert what
+/// the planner was actually told in each round.
+pub struct FakeBrain {
+    plan: Value,
+    retry_plan: Value,
+    steps: Mutex<Vec<Step>>,
+    pub prompts: Mutex<Vec<String>>,
+}
+
+impl FakeBrain {
+    /// `steps` are consumed in order; the last one repeats, so a test lists only
+    /// the verdicts it wants to change.
+    pub fn new(plan: Value, retry_plan: Value, steps: Vec<Step>) -> Self {
+        Self {
+            plan,
+            retry_plan,
+            steps: Mutex::new(steps),
+            prompts: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+#[async_trait]
+impl Brain for FakeBrain {
+    async fn ask(&self, prompt: &str) -> Result<String> {
+        self.prompts.lock().await.push(prompt.to_string());
+        if prompt.contains("planning node") || prompt.contains("resend ONLY") {
+            return Ok(if prompt.contains("WORK ALREADY COMPLETED") {
+                self.retry_plan.to_string()
+            } else {
+                self.plan.to_string()
+            });
+        }
+        if prompt.contains("Merge the worker outputs") {
+            return Ok("# deliverable\nmerged output".into());
+        }
+        if prompt.contains("Check the deliverable") {
+            let mut steps = self.steps.lock().await;
+            let step = if steps.len() > 1 {
+                steps.remove(0)
+            } else {
+                steps.first().copied().unwrap_or(("pass", ""))
+            };
+            let issues: Vec<&str> = if step.1.is_empty() {
+                vec![]
+            } else {
+                vec![step.1]
+            };
+            return Ok(json!({"verdict": step.0, "issues": issues}).to_string());
+        }
+        Ok("work".into())
+    }
+
+    async fn chat(&self, _messages: &[Value], _tools: Option<&Value>) -> Result<ChatReply> {
+        Ok(ChatReply::default())
+    }
+
+    fn label(&self) -> String {
+        "fake".into()
+    }
+
+    fn model(&self) -> String {
+        "fake".into()
+    }
+}
+
 pub struct StubWorker {
     pub bus: Option<Arc<Bus>>,
     pub ask_once: bool,

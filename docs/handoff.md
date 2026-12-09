@@ -5,11 +5,12 @@ State of the project for whoever (agent or human) continues next. Companion to
 
 ## Current state
 
-- **Version:** 2.6.0 in the tree, not tagged yet. `v2.5.0` is the last release: a **Linux**
+- **Version:** 2.7.0 in the tree, not tagged yet. `v2.5.0` is the last release: a **Linux**
   release with tag `v2.5.0`, Linux archives for x86_64-gnu, x86_64-musl and aarch64-gnu, each
-  with a sha256 plus a combined `SHA256SUMS`. 2.6.0 adds `run --plan/--dry-run/--no-verify` and
-  fixes `rorch doctor` for `[llm] via = "session"`; commit, tag and publish only after the gate
-  below passes.
+  with a sha256 plus a combined `SHA256SUMS`. 2.6.0 added `run --plan/--dry-run/--no-verify` and
+  fixed `rorch doctor` for `[llm] via = "session"`; 2.7.0 adds the targeted second round, fail
+  classification with exit `3`, `--rounds`, the stale sweep, `status --usage` and goal-fingerprint
+  idempotence. Commit, tag and publish only after the gate below passes.
   The same program shipped as `v2.4.2` and `v2.4.3`, but those tags published only the two
   x86_64 archives: their aarch64 job died on the release runner's emulator (first a virtual
   `qemu-user-static` package, then a missing foreign glibc loader). 2.4.4 replaces the emulator
@@ -17,10 +18,29 @@ State of the project for whoever (agent or human) continues next. Companion to
   macOS is not part of this release, see the macOS gate below.
 - **Language:** Rust only, no runtime inside the crate besides a running OpenCode server and
   an OpenAI-compatible brain endpoint.
-- **Code gate (Linux, 2026-12-08):** `cargo fmt --check`, `cargo clippy --all-targets -- -D
-  warnings`, `cargo test --all-targets`, `rust-anything spec check .` (6/6 cases) and
-  `rustup run 1.89.0 cargo check --all-targets` all pass on the 2.6.0 tree.
-- **Doctor and `via`:** `rorch doctor` follows the configured brain. With `via = "http"` it
+- **Code gate (Linux):** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
+  `cargo test --all-targets`, `rust-anything spec check .` and `rustup run 1.89.0 cargo check
+  --all-targets` last passed on the 2.6.0 tree (2026-12-08). The 2.7.0 tree has only been
+  `cargo build --release`-verified so far; rerun the full gate before tagging.
+- **Verify semantics (2.7.0):** a failed verdict carries `fail_kind`. `work` = a criterion is
+  unmet and a retry can help; `report` = the deliverable is done and the verifier objects to the
+  write-up, so **no second round is dispatched** — the run ends with `REPORT FAIL`, the
+  objections on stderr and exit `3`. The second round itself is targeted: `carry_forward` copies
+  every result that passed into the next round (tokens and cost zeroed, no dispatch) and the plan
+  call receives the goal, the acceptance criteria, the objections and the finished task IDs, so it
+  only plans the missing work. `--rounds N` (1–64) overrides `[run] max_rounds` for one run.
+  `--strict` on an `unverified` verdict now exits `2` (was `1`).
+- **Ledger hygiene (2.7.0):** `run`, `resume` and `status` sweep runs whose process died (30 min
+  grace, pid gone, phase still live) and print `abandoned <id>: process died`; `status --stale`
+  lists only those. `runs.goal_hash` (SHA-256 over the normalized goal plus every acceptance
+  criterion, order significant) is migrated in place and backfilled; `run` warns once per earlier
+  run with the same fingerprint and keeps going (`--force` silences it, `resume` never warns).
+  `status --usage` prints stored tokens per run and per verdict, and a blank cost means the
+  endpoint reported none — never a synthesized `0.000000`.
+- **Measured spend before 2.7.0:** 103 runs, 4.41 M output tokens, 62 % of tokens on runs that
+  never reached `pass`, fail runs alone 47 %, round 1 on average 2.6× round 0, median run 32 k
+  output tokens. These numbers are what the targeted round and the idempotence warning target;
+  re-measure with `rorch status --usage` after the next batch of runs. `rorch doctor` follows the configured brain. With `via = "http"` it
   resolves the model and `--deep` preflights the endpoint; with `via = "session"` it never sends
   a brain request — it prints `brain   session · …` and `--deep` only checks that
   `OPENCODE_SESSION_ID` is set (missing names the variable and exits 1). The
@@ -52,7 +72,8 @@ State of the project for whoever (agent or human) continues next. Companion to
 - **Spec gate:** `rust-anything spec check .` with six approved CLI cases (the `version` and
   `mcpfs_help` snapshots were approved on 2026-12-05).
 - **Coverage of behaviour:** API client (retry, poll, interrupt, export, bounded bodies), full
-  pipeline (pass, replan once, planning repair and local fallback, DAG cycle rejection, stalled
+  pipeline (pass, targeted second round that reuses finished tasks, report fail with exit `3`,
+  planning repair and local fallback, DAG cycle rejection, stalled
   resume failure, retry of failed runs, safe live-session recovery, worker panic, cancellation,
   brain outage/unverified verdict, `--no-brain`, bus questions), brain fallback chain, SQLite
   store (including corrupt acceptance/dependency data), bus round-trip, migration from an old
@@ -64,7 +85,7 @@ State of the project for whoever (agent or human) continues next. Companion to
 ```bash
 cargo test                        # offline
 cargo build --release
-./target/release/rorch --version  # rorch 2.6.0
+./target/release/rorch --version  # rorch 2.7.0
 ./target/release/rorch graph      # no server needed
 ./target/release/rorch explain    # needs a config, no server needed
 ```
@@ -112,7 +133,9 @@ With a live OpenCode server: `rorch doctor --deep`, then one small
 
 `rorch trace <id> [--limit N] [--cursor ID]` reads `events` and `tasks` from the store and prints
 a page of the timeline; `--json` emits schema version 1 and a cursor for the next page.
-`rorch status`, run JSON and trace JSON include output-token totals and endpoint-reported cost.
+`rorch status` lists runs with token totals and the endpoint-reported cost (omitted when the
+endpoint reported none); `status --usage` aggregates the same numbers per run and per verdict, and
+`status --stale` narrows the list to runs the sweep closed as abandoned.
 `rorch graph --run <id>` renders the task graph. These replace what LangGraph's checkpoint
 viewer gave the prototype, and they need no extra process.
 
@@ -160,6 +183,7 @@ viewer gave the prototype, and they need no extra process.
 | bus question never answered | `src/engine.rs` (relay), `src/bus.rs` (mark/find) |
 | child sessions pile up | `[run] keep_children`, `rorch prune`, `retention_days` |
 | run refuses to start with `--strict` | `rorch explain` (repairs list), `src/config.rs` (`clamp_report`) |
+| `run` exits `3` although the work is done | report fail: objections on stderr under `REPORT FAIL`, no retry by design; `rorch trace <id>`, `FailKind` in `src/model.rs` |
 | a worker died without a result | `src/engine.rs` (`run_batch` panic branch), `rorch logs` |
 | deadline panics / absurd timeout | `src/deadline.rs`, the `*_timeout` key in `rorch explain` |
 | `mcpfs mount` exits or the catalog is empty | `~/.local/share/rorch/mcpfs/mount.log`, `rorch mcpfs status`, `src/mcpfs.rs` |

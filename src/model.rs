@@ -66,11 +66,46 @@ pub struct TaskResult {
     pub tokens: i64,
 }
 
+/// One acceptance criterion as the verifier judged it. `evidence` names the
+/// path, command output or concrete result that decides it, so a failed
+/// criterion can be worked on without re-reading the whole deliverable.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Criterion {
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub met: bool,
+    #[serde(default)]
+    pub evidence: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Verdict {
     pub verdict: String,
     #[serde(default)]
     pub issues: Vec<String>,
+    /// Per-criterion judgement. Absent in older verification JSON, which keeps
+    /// the previous behaviour: a fail without criteria is a missing-work fail.
+    #[serde(default)]
+    pub criteria: Vec<Criterion>,
+}
+
+/// Why a run failed. `Work` means at least one criterion is unmet and another
+/// round can fix it; `Report` means the work is done and only the write-up or
+/// its evidence is wrong, so a second dispatch would repeat finished work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailKind {
+    Work,
+    Report,
+}
+
+impl FailKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FailKind::Work => "work",
+            FailKind::Report => "report",
+        }
+    }
 }
 
 impl Verdict {
@@ -87,6 +122,22 @@ impl Verdict {
         Self {
             verdict: "unverified".into(),
             issues,
+            criteria: Vec::new(),
+        }
+    }
+
+    /// Classify a failed verdict from its per-criterion judgement. No criteria
+    /// (older JSON) or any unmet criterion is a work fail: the deliverable is
+    /// missing something. Every criterion met and still `fail` is a report
+    /// fail: the verifier objects to the write-up, not to the work.
+    pub fn fail_kind(&self) -> Option<FailKind> {
+        if self.verdict != "fail" {
+            return None;
+        }
+        if self.criteria.is_empty() || self.criteria.iter().any(|criterion| !criterion.met) {
+            Some(FailKind::Work)
+        } else {
+            Some(FailKind::Report)
         }
     }
 }
@@ -101,6 +152,11 @@ pub struct RunState {
     pub synthesis: String,
     pub issues: Vec<String>,
     pub verdict: Option<String>,
+    /// Set when the run ended on a failed verification: `work` when a criterion
+    /// is unmet, `report` when every criterion is met and only the write-up is
+    /// objected to. Runtime-only, like the criteria it comes from.
+    #[serde(default)]
+    pub fail_kind: Option<String>,
     pub rounds: u32,
     pub round: u32,
     pub consults: u32,
@@ -171,9 +227,56 @@ mod tests {
             !Verdict {
                 verdict: "fail".into(),
                 issues: vec![],
+                criteria: vec![],
             }
             .unverified()
         );
+    }
+
+    #[test]
+    fn fail_kind_separates_missing_work_from_a_report_objection() {
+        let mut verdict: Verdict = serde_json::from_str(r#"{"verdict":"fail"}"#)
+            .expect("old verification JSON without criteria stays readable");
+        assert!(verdict.criteria.is_empty());
+        assert_eq!(verdict.fail_kind(), Some(FailKind::Work));
+
+        verdict.criteria = vec![
+            Criterion {
+                text: "it builds".into(),
+                met: false,
+                evidence: "no cargo build output".into(),
+            },
+            Criterion {
+                text: "it runs".into(),
+                met: true,
+                evidence: "t1: cargo run exit 0".into(),
+            },
+        ];
+        assert_eq!(
+            verdict.fail_kind(),
+            Some(FailKind::Work),
+            "one unmet criterion is missing work"
+        );
+
+        verdict.criteria[0].met = true;
+        assert_eq!(verdict.fail_kind(), Some(FailKind::Report));
+
+        verdict.verdict = "pass".into();
+        assert_eq!(verdict.fail_kind(), None, "a pass needs no classification");
+        assert!(verdict.passed());
+    }
+
+    #[test]
+    fn criteria_are_read_from_the_verifier_json() {
+        let verdict: Verdict = serde_json::from_str(
+            r#"{"verdict":"fail","criteria":[{"text":"it works","met":true,"evidence":"t1 output"}],"issues":["quote the path"]}"#,
+        )
+        .expect("per-criterion verification JSON");
+        assert_eq!(verdict.criteria.len(), 1);
+        assert_eq!(verdict.criteria[0].text, "it works");
+        assert!(verdict.criteria[0].met);
+        assert_eq!(verdict.criteria[0].evidence, "t1 output");
+        assert_eq!(verdict.issues, vec!["quote the path".to_string()]);
     }
 
     #[test]

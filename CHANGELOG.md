@@ -4,6 +4,61 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [2.7.0] — 2026-12-09
+
+A run is now honest about what it spent and what it is retrying. The second verification round
+does not re-dispatch work that already passed, a failed verdict says whether the **work** or only
+the **report** is wrong, and `rorch run` warns when the same goal and acceptance are already in the
+ledger instead of silently paying for a second copy.
+
+Measured on this machine's ledger (`rorch status --usage`) before the change: 103 runs, 4.41 M
+output tokens in total, and **62 % of all output tokens were spent on runs that never reached a
+`pass`** — fail runs alone account for 47 %. Round 1 was on average **2.6× more expensive than
+round 0**, because the old replan handed the whole plan back to the workers again; the median run
+cost 32 k output tokens. Those numbers are the reason for the three changes below (targeted second
+round, fail classification, idempotence warning) and for making usage readable at all.
+
+### Added
+- **Targeted second round.** A verification fail no longer re-plans the goal from scratch. Every
+  task that passed in the round that just failed is carried into the next round as done (no
+  dispatch, no tokens, no cost), and the plan call gets the objective, the objections and the
+  finished task IDs so it only plans the missing work. The round is recorded with a `plan` event
+  reading `round N: reusing M completed task(s) (ids), no new dispatch`. The carried result keeps
+  its output for synthesis and is never sent to a worker twice.
+- **Fail classification: work vs report, and exit code `3`.** A failed verdict now carries
+  `fail_kind`: `work` means at least one acceptance criterion is unmet and another round can fix
+  it; `report` means the work is done and the verifier objects to the write-up or its evidence, so
+  no second round is dispatched. A report fail prints `REPORT FAIL`, the objections and the
+  synthesis as the deliverable, writes `fail_kind` into `run --json`, and exits **`3`** — a work
+  fail keeps the documented `0` (the run happened; the evidence on disk is short). A script can
+  now branch on "work is done, the write-up is objected to" without parsing stderr.
+- **`--rounds N`** on `run` and `audit`: the CLI override for `[run] max_rounds` (1–64), so one
+  invocation can allow or refuse a retry without editing the config. The banner and `rorch
+  explain` print the effective value.
+- **Stale-run sweep.** `run`, `resume` and `status` close out runs whose process died before they
+  started (30 min grace, pid gone, phase still live) and say `abandoned <id>: process died`
+  instead of listing a corpse as in-flight work. `status --stale` lists only those abandoned runs.
+- **`status --usage`.** Stored spend per run and aggregated by verdict: tasks, results, output
+  tokens and endpoint-reported cost. Tokens are the worker endpoints' own counts, so a run whose
+  endpoint reported nothing shows a blank cost instead of a confident `0.000000`.
+- **Goal-fingerprint idempotence.** `runs.goal_hash` stores a SHA-256 over the normalized goal and
+  acceptance criteria (whitespace collapsed, criteria order significant). Before dispatch, `run`
+  prints one warning per earlier run with the same fingerprint — id, verdict, phase, age — and
+  keeps going: repeated work is the operator's call. `--force` silences the warning; `resume`
+  never warns. The column is added by an in-place migration and backfilled for existing rows, and a
+  second open writes nothing.
+
+### Changed
+- **`--no-brain` is a declared cheap lane, not an outage workaround.** The flag means "no LLM
+  call at all": one local `coder` task, verification left to the operator, and the banner now
+  prints `lane: local single-writer lane · verify = operator` so nobody mistakes it for a normal
+  run. `--strict --no-brain` is refused as contradictory (exit `2`).
+- **`--strict` with an `unverified` verdict exits `2`**, not `1`. The run is a usage outcome (the
+  operator demanded a gate that no verdict can satisfy), and `2` is the code scripts already
+  reserve for bad invocation.
+- `rorch status` omits the cost field when the endpoint reported none, rather than printing
+  `reported_cost=0.000000` for a run that did spend tokens.
+
 ## [2.6.0] — 2026-12-08
 
 Planning and verification became optional steps instead of fixed ones, and `rorch doctor` stopped

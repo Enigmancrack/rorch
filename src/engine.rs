@@ -22,7 +22,7 @@ use crate::brain::Brain;
 use crate::bus::Bus;
 use crate::config::Config;
 use crate::executors::{LiveSessions, Worker};
-use crate::model::{Plan, RunState, Task, TaskResult, Verdict, is_role};
+use crate::model::{FailKind, Plan, RunState, Task, TaskResult, Verdict, is_role};
 use crate::store::Store;
 
 const PLAN_PROMPT: &str = r#"You are the planning node of an orchestrator.
@@ -32,7 +32,7 @@ GOAL: {goal}
 ACCEPTANCE CRITERIA:
 {acceptance}
 
-{feedback}Split the goal into at most {max_tasks} tasks. One worker executes one task with a
+{feedback}{reused}Split the goal into at most {max_tasks} tasks. One worker executes one task with a
 fresh context and sees only its brief, so every brief must be self-contained:
 
 - the task goal in one sentence, outcome-shaped
@@ -62,7 +62,7 @@ GOAL: {goal}
 ACCEPTANCE CRITERIA:
 {acceptance}
 
-Fix the problem and resend ONLY the JSON object, no prose, no code fence,
+{reused}Fix the problem and resend ONLY the JSON object, no prose, no code fence,
 at most {max_tasks} tasks. Every dependency must name another task, and the
 dependency graph must be acyclic:
 {"tasks":[{"id":"t1","role":"researcher","brief":"...","depends_on":[]}]}
@@ -92,11 +92,16 @@ ACCEPTANCE CRITERIA:
 DELIVERABLE:
 {synthesis}
 
-Pass a criterion only when the deliverable shows it is met — a cited path, command output or
-concrete result. A claim with no evidence behind it is unmet. Do not fail for style, wording or
-extra material. Fail only for criteria that are genuinely unmet, and name the missing evidence.
+Judge every acceptance criterion separately, and judge it only from cited evidence: an exact
+path, a command and its output, or a concrete result that the deliverable names. A claim with
+no evidence behind it is unmet. Do not fail for style, wording or extra material. Fail only for
+criteria that are genuinely unmet, and name the missing evidence.
 
-Return ONLY JSON: {"verdict":"pass"|"fail","issues":["..."]}
+Return ONLY JSON, no prose, no code fence:
+{"verdict":"pass"|"fail","criteria":[{"text":"<criterion>","met":true|false,"evidence":"<path, command output or result that decides it>"}],"issues":["<what is missing or contradictory>"]}
+
+`criteria` must carry one entry per acceptance criterion, in the order given. `verdict` is
+"pass" only when every criterion is met; otherwise "fail" and every gap appears in `issues`.
 "#;
 
 enum Batch {
@@ -250,6 +255,21 @@ impl Engine {
                     bail!("cancelled");
                 };
                 state.tasks = planned?;
+                if state.round > 0 {
+                    let reused: HashSet<String> = state
+                        .results_for_round(state.round)
+                        .iter()
+                        .map(|result| result.task_id.clone())
+                        .collect();
+                    for (from, to) in avoid_reused_ids(&mut state.tasks, &reused, state.round) {
+                        let note = format!(
+                            "planned task {from} reuses the id of a carried result; dispatched as {to}"
+                        );
+                        eprintln!("[rorch] {note}");
+                        self.event(&state.run_id, "plan", "warn", None, &note, None)
+                            .await;
+                    }
+                }
                 self.store
                     .save_tasks(&state.run_id, state.round, &state.tasks)
                     .await?;
@@ -422,6 +442,8 @@ impl Engine {
             };
             state.verdict = Some(verdict.verdict.clone());
             state.issues = verdict.issues.clone();
+            let fail_kind = verdict.fail_kind();
+            state.fail_kind = fail_kind.map(|kind| kind.as_str().to_string());
             state.rounds += 1;
             self.store
                 .set_outcome(
@@ -456,14 +478,35 @@ impl Engine {
             )
             .await;
 
-            if verdict.passed() || verdict.unverified() || state.rounds >= self.cfg.max_rounds {
+            if let Some(FailKind::Report) = fail_kind {
+                let note = format!(
+                    "verdict fail (report): all {} acceptance criterion/criteria are met; the \
+                     objection is in the write-up, so no second round is dispatched",
+                    verdict.criteria.len()
+                );
+                if self.stream {
+                    println!(
+                        "  report fail · {} objection(s) · round 2 skipped",
+                        verdict.issues.len()
+                    );
+                }
+                self.event(&state.run_id, "verify", "warn", None, &note, None)
+                    .await;
+            }
+
+            if verdict.passed()
+                || verdict.unverified()
+                || state.rounds >= self.cfg.max_rounds
+                || matches!(fail_kind, Some(FailKind::Report))
+            {
                 break;
             }
             self.print_phase("retry (verify failed)");
+            let carried = self.carry_forward(state).await?;
             state.round += 1;
             self.store.set_round(&state.run_id, state.round).await?;
             state.tasks.clear();
-            state.results.clear();
+            state.results = carried;
             state.synthesis.clear();
         }
         Ok(())
@@ -475,12 +518,19 @@ impl Engine {
         } else {
             None
         };
-        let draft = draft_plan(
+        let done: Vec<TaskResult> = state
+            .results_for_round(state.round)
+            .into_iter()
+            .filter(|result| result.ok)
+            .cloned()
+            .collect();
+        let draft = draft_plan_with_done(
             &self.cfg,
             self.brain.as_ref(),
             &state.goal,
             &state.acceptance,
             &state.issues,
+            &done,
             plan_file,
         )
         .await;
@@ -529,6 +579,42 @@ impl Engine {
                 self.event(run, phase, "warn", None, line, None).await;
             }
         }
+    }
+
+    /// A failed verification moves the run into the next round. Work that already
+    /// passed is not repeated: every successful result of the round that just
+    /// failed is copied into the new round, so it counts as done in `ready_batch`
+    /// and enters synthesis, and never reaches a worker again. The copy carries no
+    /// tokens and no cost, because nothing new was spent on it.
+    async fn carry_forward(&self, state: &RunState) -> Result<Vec<TaskResult>> {
+        let next = state.round + 1;
+        let mut carried = self.store.ok_results(&state.run_id, state.round).await?;
+        for result in &mut carried {
+            result.round = next;
+            result.tokens = 0;
+            result.cost = 0.0;
+            self.store.save_result(&state.run_id, result).await?;
+        }
+        if !carried.is_empty() {
+            let ids = carried
+                .iter()
+                .map(|result| result.task_id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            self.event(
+                &state.run_id,
+                "plan",
+                "info",
+                None,
+                &format!(
+                    "round {next}: reusing {} completed task(s) ({ids}), no new dispatch",
+                    carried.len()
+                ),
+                None,
+            )
+            .await;
+        }
+        Ok(carried)
     }
 
     async fn ready_batch(&self, state: &RunState) -> Result<Vec<Task>> {
@@ -801,11 +887,13 @@ impl Engine {
                     serde_json::from_value::<Verdict>(value).unwrap_or_else(|_| Verdict {
                         verdict: "fail".into(),
                         issues: vec!["verification output was not parseable".into()],
+                        criteria: Vec::new(),
                     })
                 }
                 None => Verdict {
                     verdict: "fail".into(),
                     issues: vec!["verification output was not parseable".into()],
+                    criteria: Vec::new(),
                 },
             },
             Err(err) => {
@@ -1209,6 +1297,21 @@ pub async fn draft_plan(
     issues: &[String],
     plan_file: Option<&PlanFile>,
 ) -> PlanDraft {
+    draft_plan_with_done(cfg, brain, goal, acceptance, issues, &[], plan_file).await
+}
+
+/// `draft_plan` for a retry round: `done` holds the successful results carried
+/// over from the previous round, so the prompt forbids repeating them and asks
+/// only for the tasks that close the objections.
+pub async fn draft_plan_with_done(
+    cfg: &Config,
+    brain: &dyn Brain,
+    goal: &str,
+    acceptance: &[String],
+    issues: &[String],
+    done: &[TaskResult],
+    plan_file: Option<&PlanFile>,
+) -> PlanDraft {
     if let Some(plan_file) = plan_file {
         return PlanDraft {
             tasks: plan_file.tasks.clone(),
@@ -1217,7 +1320,7 @@ pub async fn draft_plan(
             file: Some(plan_file.path.clone()),
         };
     }
-    let prompt = plan_prompt(goal, acceptance, issues, cfg.max_tasks);
+    let prompt = plan_prompt(goal, acceptance, issues, done, cfg.max_tasks);
     let raw = match brain.ask(&prompt).await {
         Ok(raw) => raw,
         Err(err) => {
@@ -1235,7 +1338,7 @@ pub async fn draft_plan(
         Ok(plan) => plan,
         Err(problem) => {
             notes.push(PlanNote::Repairing(problem.to_string()));
-            let repair = repair_prompt(&problem.to_string(), goal, acceptance, cfg.max_tasks);
+            let repair = repair_prompt(&problem.to_string(), goal, acceptance, done, cfg.max_tasks);
             let raw = match brain.ask(&repair).await {
                 Ok(raw) => raw,
                 Err(err) => {
@@ -1271,7 +1374,13 @@ pub async fn draft_plan(
     }
 }
 
-fn plan_prompt(goal: &str, acceptance: &[String], issues: &[String], max_tasks: usize) -> String {
+fn plan_prompt(
+    goal: &str,
+    acceptance: &[String],
+    issues: &[String],
+    done: &[TaskResult],
+    max_tasks: usize,
+) -> String {
     let feedback = if issues.is_empty() {
         String::new()
     } else {
@@ -1288,14 +1397,90 @@ fn plan_prompt(goal: &str, acceptance: &[String], issues: &[String], max_tasks: 
         .replace("{goal}", goal)
         .replace("{acceptance}", &acceptance_text(acceptance))
         .replace("{feedback}", &feedback)
+        .replace("{reused}", &reused_text(done))
         .replace("{max_tasks}", &max_tasks.to_string())
 }
 
-fn repair_prompt(problem: &str, goal: &str, acceptance: &[String], max_tasks: usize) -> String {
+/// The block telling the planner what an earlier round already finished, so a
+/// retry plans remediation instead of repeating completed work.
+fn reused_text(done: &[TaskResult]) -> String {
+    if done.is_empty() {
+        return String::new();
+    }
+    let mut text =
+        String::from("WORK ALREADY COMPLETED in an earlier round (kept as done, not run again):\n");
+    for result in done {
+        let head = event_detail(&result.output.replace('\n', " "), 400);
+        text.push_str(&format!(
+            "- {} ({}): {}\n",
+            result.task_id, result.role, head
+        ));
+    }
+    text.push_str(
+        "\nDo NOT repeat this work and do NOT plan a task that redelivers it. Plan only the \
+         tasks that close the objections above, one task per objection that needs work. Use task \
+         IDs that do not collide with the completed ones.\n\n",
+    );
+    text
+}
+
+/// Rename planned tasks whose ids already carry a completed result: a reused id
+/// counts as done in `ready_batch`, so without a rename the task would be
+/// planned and never dispatched.
+fn avoid_reused_ids(
+    tasks: &mut [Task],
+    reused: &HashSet<String>,
+    round: u32,
+) -> Vec<(String, String)> {
+    let mut renames: Vec<(String, String)> = Vec::new();
+    let mut taken: HashSet<String> = reused.clone();
+    for task in tasks.iter_mut() {
+        if !reused.contains(&task.id) {
+            taken.insert(task.id.clone());
+            continue;
+        }
+        let original = task.id.clone();
+        let mut candidate = format!("{original}-r{round}");
+        let mut suffix = 2;
+        while taken.contains(&candidate) {
+            candidate = format!("{original}-r{round}-{suffix}");
+            suffix += 1;
+        }
+        taken.insert(candidate.clone());
+        task.id = candidate.clone();
+        renames.push((original, candidate));
+    }
+    if !renames.is_empty() {
+        let map: HashMap<String, String> = renames.iter().cloned().collect();
+        for task in tasks.iter_mut() {
+            let id = task.id.clone();
+            task.depends_on = task
+                .depends_on
+                .iter()
+                .map(|dependency| {
+                    map.get(dependency)
+                        .cloned()
+                        .unwrap_or_else(|| dependency.clone())
+                })
+                .filter(|dependency| dependency != &id)
+                .collect();
+        }
+    }
+    renames
+}
+
+fn repair_prompt(
+    problem: &str,
+    goal: &str,
+    acceptance: &[String],
+    done: &[TaskResult],
+    max_tasks: usize,
+) -> String {
     REPAIR_PROMPT
         .replace("{problem}", &event_detail(problem, 240))
         .replace("{goal}", goal)
         .replace("{acceptance}", &acceptance_text(acceptance))
+        .replace("{reused}", &reused_text(done))
         .replace("{max_tasks}", &max_tasks.to_string())
 }
 

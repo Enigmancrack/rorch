@@ -16,7 +16,7 @@ use crate::config::{self, Config};
 use crate::engine::{self, Engine};
 use crate::executors::{LiveSessions, RealWorker};
 use crate::model::{RunState, Task};
-use crate::store::{Store, Usage};
+use crate::store::{STALE_GRACE_MS, Store, Usage, goal_hash};
 
 #[derive(Parser)]
 #[command(
@@ -54,6 +54,19 @@ fn positive_usize(raw: &str) -> std::result::Result<usize, String> {
     Ok(value)
 }
 
+/// `--rounds`: how many verify attempts a run may spend. Mirrors the config
+/// clamp in `Config::normalize` (1..=64) so the flag cannot set a budget the
+/// config loader would have rejected.
+fn round_budget(raw: &str) -> std::result::Result<u32, String> {
+    let value: u32 = raw
+        .parse()
+        .map_err(|_| format!("{raw} is not a whole number"))?;
+    if !(1..=64).contains(&value) {
+        return Err("must be between 1 and 64".to_string());
+    }
+    Ok(value)
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Plan, fan out to parallel workers, synthesize and verify.
@@ -79,12 +92,18 @@ enum Command {
         /// Dispatch a plan from a JSON file instead of asking the brain to plan.
         #[arg(long, value_name = "PATH")]
         plan: Option<PathBuf>,
+        /// Verification rounds before the run ends as failed (default: config, 2).
+        #[arg(long, value_name = "N", value_parser = round_budget)]
+        rounds: Option<u32>,
         /// Print the plan and exit without creating a session, dispatching or storing a run.
         #[arg(long = "dry-run")]
         dry_run: bool,
         /// Skip the verify call: the run ends unverified and acceptance stays with the operator.
         #[arg(long = "no-verify", conflicts_with = "strict")]
         no_verify: bool,
+        /// Do not warn when a stored run already has the same goal and acceptance.
+        #[arg(long)]
+        force: bool,
         /// Refuse to run on a config rorch had to repair, and on an unverified verdict.
         #[arg(long)]
         strict: bool,
@@ -116,6 +135,12 @@ enum Command {
     Status {
         #[arg(short = 'n', long, default_value_t = 20, value_parser = positive_usize)]
         limit: usize,
+        /// Only runs whose process died and that a sweep closed as abandoned.
+        #[arg(long)]
+        stale: bool,
+        /// Show stored tokens and task counts per run and per verdict.
+        #[arg(long, conflicts_with = "stale")]
+        usage: bool,
     },
     /// Explain the effective configuration in words.
     Explain,
@@ -252,11 +277,18 @@ pub async fn main() -> Result<()> {
             json_out,
             no_brain,
             plan,
+            rounds,
             dry_run,
             no_verify,
+            force,
             strict,
         } => {
             let mut cfg = Config::load();
+            // `--rounds` is the CLI override for `[run] max_rounds`; everything
+            // downstream (engine, banner, explain) reads `cfg.max_rounds`.
+            if let Some(rounds) = rounds {
+                cfg.max_rounds = rounds;
+            }
             if let Some(executor) = executor {
                 cfg.executor = executor.to_ascii_lowercase();
             }
@@ -268,7 +300,7 @@ pub async fn main() -> Result<()> {
             }
             run_command(
                 goal, acceptance, thread_id, cfg, stream, json_out, false, no_brain, strict, plan,
-                dry_run, no_verify,
+                dry_run, no_verify, force,
             )
             .await
         }
@@ -311,7 +343,7 @@ pub async fn main() -> Result<()> {
             };
             run_command(
                 goal, criteria, tid, cfg, !no_stream, json_out, false, false, strict, None, false,
-                false,
+                false, false,
             )
             .await
         }
@@ -330,10 +362,15 @@ pub async fn main() -> Result<()> {
                 None,
                 false,
                 false,
+                false,
             )
             .await
         }
-        Command::Status { limit } => status(limit).await,
+        Command::Status {
+            limit,
+            stale,
+            usage,
+        } => status(limit, stale, usage).await,
         Command::Explain => explain(),
         Command::Doctor { deep } => doctor(deep).await,
         Command::Models { probe_all } => models(probe_all).await,
@@ -382,6 +419,7 @@ async fn run_command(
     plan: Option<PathBuf>,
     dry_run: bool,
     no_verify: bool,
+    force: bool,
 ) -> Result<()> {
     if strict && !cfg.problems.is_empty() {
         bail!(
@@ -395,6 +433,14 @@ async fn run_command(
         thread_id
     };
     let mut cfg = cfg;
+    // `--strict` promises a run that fails when verification did not happen, and
+    // `--no-brain` deliberately leaves verification to the operator: the pair is a
+    // contradiction, so it is refused as bad usage before anything is created.
+    if strict && no_brain {
+        usage_exit(
+            "--strict cannot be used with --no-brain: the cheap lane leaves verification to the operator",
+        );
+    }
     // Without a brain there is no repair round: one round is the whole budget.
     if no_brain {
         cfg.max_rounds = 1;
@@ -444,6 +490,22 @@ async fn run_command(
         }
     }
     let store = Store::open(&config::store_path()).await?;
+    // Close out runs whose process died before this one starts: `run` and
+    // `resume` both pass through here, and a corpse must not sit in `dispatch`
+    // looking like live work while a new run shares the ledger.
+    for stale_id in store.sweep_stale(STALE_GRACE_MS).await? {
+        eprintln!("[rorch] abandoned {stale_id}: process died");
+    }
+    // Same normalized goal and acceptance as an earlier run? Say so, then keep
+    // going: the ledger already holds 2–3 copies of some goals and repeated work
+    // is the operator's call, not something rorch silently pays for. `--force`
+    // silences the warning; the stored fingerprint is the same either way.
+    if !resume && !force && !goal.trim().is_empty() {
+        let hash = goal_hash(&goal, &acceptance);
+        for prior in store.prior_goals(&hash, &thread_id, 3).await? {
+            eprintln!("[rorch] {}", prior.warning());
+        }
+    }
     let usage_store = store.clone();
     let bus = Arc::new(Bus::open(&thread_id, &config::bus_path()).await?);
     let brain: Arc<dyn Brain> = if no_brain {
@@ -482,7 +544,7 @@ async fn run_command(
     };
 
     if !json_out {
-        banner(&cfg, brain.as_ref(), &thread_id, resume);
+        banner(&cfg, brain.as_ref(), &thread_id, resume, no_brain);
     }
     let cancel = engine.cancel_handle();
     spawn_cancel_watcher(cancel);
@@ -493,9 +555,22 @@ async fn run_command(
     } else {
         print_result(&state);
     }
+    if state.fail_kind.as_deref() == Some("report") {
+        report_fail(&state);
+        std::process::exit(exit_code_for(&state));
+    }
     if state.verdict.as_deref() == Some("unverified") {
         warn_unverified(&state, no_verify);
-        if strict || !state.any_task_completed() {
+        // `--strict` asked for a gate and the run has no verdict to gate on:
+        // that is exit 2 (bad usage), the same code clap uses, so a script
+        // branching on 2 covers both a bad flag and a missing verdict.
+        if strict {
+            eprintln!(
+                "error: --strict: the run ended unverified; acceptance is left to the operator."
+            );
+            std::process::exit(2);
+        }
+        if !state.any_task_completed() {
             bail!(
                 "verification was unavailable; see `rorch logs {}`",
                 state.run_id
@@ -547,6 +622,47 @@ fn spawn_cancel_watcher(cancel: tokio_util::sync::CancellationToken) {
     });
 }
 
+/// Exit code for a report fail. A work fail keeps the documented `0` (the run
+/// happened; acceptance is short of evidence on disk) and an infrastructure
+/// error is `1`, so a script can tell "work is done, the write-up is objected
+/// to" apart from both without parsing stderr.
+const REPORT_FAIL_EXIT: i32 = 3;
+
+/// Exit code a finished run reports. Documented codes stay untouched — `0`
+/// when the command ran (a work fail included), `1` infrastructure, `2` usage —
+/// and a report fail adds its own so a script can branch on "work is done, the
+/// write-up is objected to" without reading stderr.
+fn exit_code_for(state: &RunState) -> i32 {
+    if state.fail_kind.as_deref() == Some("report") {
+        REPORT_FAIL_EXIT
+    } else {
+        0
+    }
+}
+
+/// A report fail means every acceptance criterion was met and the verifier still
+/// said `fail`: the deliverable is done, the objection is to its wording or its
+/// citations. No second round runs, so the operator gets the synthesis plus the
+/// objections and a distinct exit code to branch on.
+fn report_fail(state: &RunState) {
+    eprintln!(
+        "{}",
+        "REPORT FAIL: every acceptance criterion is met; the verifier objects to the write-up."
+            .yellow()
+            .bold()
+    );
+    for issue in &state.issues {
+        eprintln!("  - {issue}");
+    }
+    eprintln!(
+        "WARN no second round was dispatched: a retry would repeat finished work. The RESULT above is the deliverable."
+    );
+    eprintln!(
+        "WARN inspect the evidence with `rorch trace {}`.",
+        state.run_id
+    );
+}
+
 /// An unverified run is not a pass: say so on stderr and hand the operator the
 /// acceptance criteria to run, whatever the exit code says.
 ///
@@ -583,13 +699,20 @@ fn warn_unverified(state: &RunState, no_verify: bool) {
     );
 }
 
-fn banner(cfg: &Config, brain: &dyn Brain, thread_id: &str, resume: bool) {
+fn banner(cfg: &Config, brain: &dyn Brain, thread_id: &str, resume: bool, no_brain: bool) {
     let verb = if resume { "resuming" } else { "run" };
     println!("{} · {verb} {}", "rorch".bold(), thread_id.cyan());
+    if no_brain {
+        println!("  lane: local single-writer lane · verify = operator");
+    }
     println!("  brain: {}", brain.label());
     println!(
         "  workers: {} · {} in parallel · timeout {} s · max {} tasks",
         cfg.executor, cfg.max_parallel, cfg.task_timeout, cfg.max_tasks
+    );
+    println!(
+        "  rounds: {} · verify attempts before the run ends failed (--rounds N)",
+        cfg.max_rounds
     );
     let roles: Vec<String> = crate::model::ROLES
         .iter()
@@ -640,6 +763,7 @@ fn print_json(state: &RunState, usage: Usage) {
         "schema_version": 1,
         "thread_id": state.run_id,
         "verdict": state.verdict,
+        "fail_kind": state.fail_kind,
         "rounds": state.rounds,
         "synthesis": state.synthesis,
         "usage": usage,
@@ -746,6 +870,12 @@ async fn graph(run: Option<String>) -> Result<()> {
         );
     }
     println!("  end");
+    // An abandoned run has no live task status to colour: the whole round died
+    // with the process, so the subgraph itself carries the colour.
+    if record.phase == "abandoned" {
+        println!("  classDef abandoned {}", status_style("abandoned"));
+        println!("  class round{round} abandoned");
+    }
     for status in ["running", "done", "failed", "cancelled", "pending"] {
         let ids: Vec<String> = tasks
             .iter()
@@ -774,6 +904,7 @@ fn status_style(status: &str) -> &'static str {
         "done" => "fill:#1b5e20,color:#ffffff",
         "failed" => "fill:#b71c1c,color:#ffffff",
         "cancelled" => "fill:#616161,color:#ffffff",
+        "abandoned" => "fill:#6d4c41,color:#ffffff",
         "running" => "fill:#0d47a1,color:#ffffff",
         _ => "fill:#37474f,color:#ffffff",
     }
@@ -873,25 +1004,131 @@ fn human_ms(ms: i64) -> String {
     }
 }
 
-async fn status(limit: usize) -> Result<()> {
+async fn status(limit: usize, stale: bool, usage: bool) -> Result<()> {
     let store = Store::open(&config::store_path()).await?;
-    let runs = store.list_runs(limit).await?;
+    // A run whose process died never leaves its phase on its own, so close the
+    // corpses before listing: the ledger must not show them as in-flight work.
+    for id in store.sweep_stale(STALE_GRACE_MS).await? {
+        eprintln!("[rorch] abandoned {id}: process died");
+    }
+    if usage {
+        return print_usage(&store, limit).await;
+    }
+    let runs = if stale {
+        store.abandoned_runs(limit).await?
+    } else {
+        store.list_runs(limit).await?
+    };
     if runs.is_empty() {
-        println!("no runs yet");
+        println!(
+            "{}",
+            if stale {
+                "no abandoned runs"
+            } else {
+                "no runs yet"
+            }
+        );
         return Ok(());
     }
     for run in runs {
         let verdict = run.verdict.unwrap_or_else(|| "-".into());
         let error = run
             .error
+            .filter(|e| !e.is_empty())
             .map(|e| format!(" · {}", e.chars().take(80).collect::<String>()))
             .unwrap_or_default();
+        // `reported_cost` is the endpoint's own number, not a calculation. A
+        // session brain exports none, so `0.000000` would claim a free run:
+        // print the field only when the endpoint actually reported a cost.
+        let cost = if run.reported_cost > 0.0 {
+            format!(" reported_cost={:.6}", run.reported_cost)
+        } else {
+            String::new()
+        };
         println!(
-            "{}  {:<9} verdict={:<10} rounds={} output_tokens={} reported_cost={:.6}{error}",
-            run.id, run.phase, verdict, run.rounds, run.output_tokens, run.reported_cost
+            "{}  {:<9} verdict={:<10} rounds={} output_tokens={}{cost}{error}",
+            run.id, run.phase, verdict, run.rounds, run.output_tokens
         );
     }
     Ok(())
+}
+
+/// `status --usage`: stored spend per run and per verdict. Costs are only what
+/// the endpoint reported; a blank cost is unknown, not zero.
+async fn print_usage(store: &Store, limit: usize) -> Result<()> {
+    let rows = store.usage_rows(limit).await?;
+    if rows.is_empty() {
+        println!("no runs yet");
+        return Ok(());
+    }
+    println!(
+        "{}",
+        "USAGE (sums of stored results; a blank cost means the endpoint reported none)".bold()
+    );
+    println!(
+        "  {:<14} {:<9} {:<10} {:>5} {:>7} {:>13}  cost",
+        "run", "phase", "verdict", "tasks", "results", "output_tokens"
+    );
+    for row in &rows {
+        println!(
+            "  {:<14} {:<9} {:<10} {:>5} {:>7} {:>13}  {}",
+            row.id,
+            row.phase,
+            verdict_label(&row.verdict),
+            row.tasks,
+            row.results,
+            row.output_tokens,
+            cost_cell(row.reported_cost)
+        );
+    }
+    println!("{}", "  by verdict".bold());
+    println!(
+        "  {:<10} {:>4} {:>5} {:>7} {:>13}  cost",
+        "verdict", "runs", "tasks", "results", "output_tokens"
+    );
+    let mut runs = 0;
+    let mut tasks = 0;
+    let mut results = 0;
+    let mut tokens = 0;
+    let mut cost = 0.0;
+    for verdict in crate::store::sum_by_verdict(&rows) {
+        runs += verdict.runs;
+        tasks += verdict.tasks;
+        results += verdict.results;
+        tokens += verdict.output_tokens;
+        cost += verdict.reported_cost;
+        println!(
+            "  {:<10} {:>4} {:>5} {:>7} {:>13}  {}",
+            verdict_label(&verdict.verdict),
+            verdict.runs,
+            verdict.tasks,
+            verdict.results,
+            verdict.output_tokens,
+            cost_cell(verdict.reported_cost)
+        );
+    }
+    println!(
+        "  {:<10} {:>4} {:>5} {:>7} {:>13}  {}",
+        "total",
+        runs,
+        tasks,
+        results,
+        tokens,
+        cost_cell(cost)
+    );
+    Ok(())
+}
+
+fn verdict_label(verdict: &Option<String>) -> &str {
+    verdict.as_deref().unwrap_or("-")
+}
+
+fn cost_cell(cost: f64) -> String {
+    if cost > 0.0 {
+        format!("{cost:.6}")
+    } else {
+        "-".to_string()
+    }
 }
 
 fn explain() -> Result<()> {
@@ -925,7 +1162,7 @@ fn explain() -> Result<()> {
         config::bus_path().display()
     );
     println!(
-        "  · Verification: max {} attempts, after that the run ends as failed.",
+        "  · Verification: max {} round(s), after that the run ends as failed (--rounds N).",
         cfg.max_rounds
     );
     println!(
@@ -1581,5 +1818,23 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["/api/session/old"]
         );
+    }
+
+    #[test]
+    fn a_report_fail_gets_its_own_exit_code_and_everything_else_stays_zero() {
+        let mut state = RunState::new("r", "g", vec![]);
+        assert_eq!(exit_code_for(&state), 0, "a run without a verdict exits 0");
+        state.verdict = Some("pass".into());
+        assert_eq!(exit_code_for(&state), 0);
+        state.verdict = Some("fail".into());
+        state.fail_kind = Some("work".into());
+        assert_eq!(
+            exit_code_for(&state),
+            0,
+            "a work fail keeps the documented 0"
+        );
+        state.fail_kind = Some("report".into());
+        assert_eq!(exit_code_for(&state), REPORT_FAIL_EXIT);
+        assert_eq!(REPORT_FAIL_EXIT, 3, "3 is unused: 0 ok, 1 infra, 2 usage");
     }
 }
