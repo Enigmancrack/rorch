@@ -95,13 +95,14 @@ risks with `file:line`).
 | Command | What it does |
 |---|---|
 | `run <goal> -a <criterion>` | plan → parallel dispatch → synthesize → verify |
-| `run ... --no-brain` | outage mode: no LLM plan or verify, one local `coder` task, acceptance printed for the operator |
+| `run ... --no-brain` | declared cheap lane / outage mode: no LLM plan or verify, one local `coder` task, banner marks the lane, acceptance printed for the operator |
 | `run ... --plan <PATH>` | dispatch a `model::Plan` JSON file instead of asking the brain to plan; validated by the same checks a brain plan goes through |
 | `run ... --dry-run` | print the plan (brain or `--plan`) and exit `0` — no session, no dispatch, no stored run |
 | `run ... --no-verify` | skip the verify call: verdict `unverified`, acceptance left to the operator; `--strict` refuses the combination |
+| `run ... --rounds N` | verification rounds before the run ends failed (1–64, overrides `[run] max_rounds`); round 1 onwards only plans the work that is still missing |
 | `audit <path>` | structure + build/test/lint + risks, three fixed tasks |
 | `resume <thread-id>` | continue a stored run, skipping finished workers |
-| `status` / `logs` / `explain` | stored runs, event log, effective configuration |
+| `status [--stale] [--usage]` / `logs` / `explain` | stored runs (all, only abandoned ones, or spend per run and per verdict), event log, effective configuration |
 | `trace <id> [--json] [--limit N] [--cursor ID]` | paginated run timeline: events, task states, total duration and usage |
 | `graph [--run <id>]` | the state machine as Mermaid, or one run's tasks with their status |
 | `doctor [--deep]` | preflight: config validity, `opencode` on `PATH`, service, server, model, writable state dir, ledger, FUSE/mcpfs when configured; **exits 1 on any failure**, `--deep` adds a real model call |
@@ -115,12 +116,22 @@ risks with `file:line`).
 checkpointed before prompts are sent; if a live session cannot be inspected or interrupted,
 resume stops rather than dispatching a possible second writer.
 
-Exit codes: `0` the command ran (the verdict says whether it passed), `1` infrastructure
-error, `2` bad CLI usage. An `unverified` verdict (the brain was unreachable during
-verification) exits `1` only when no task completed; when the workers finished it exits `0`
-with a `WARN` and the acceptance criteria to check by hand — it never claims a pass.
-`--strict` turns that into a hard failure and also refuses to start when the config file had to
-be repaired (bad values are clamped, never silently accepted; `rorch explain` lists the repairs).
+Exit codes:
+
+| Code | Meaning |
+|---|---|
+| `0` | the command ran; the verdict says whether it passed. A **work** fail is `0` too — the run happened, the evidence on disk is short |
+| `1` | infrastructure error (no server, brain unreachable, store unreadable); also an `unverified` run where no task completed |
+| `2` | bad CLI usage, `--strict` refusing a repaired config, or `--strict` on an `unverified` verdict |
+| `3` | **report** fail: every acceptance criterion is met and the verifier objects to the write-up; no second round was dispatched, the synthesis is the deliverable |
+
+An `unverified` verdict (the brain was unreachable during verification, or `--no-verify` was
+passed) is not a pass: it exits `1` only when no task completed, and `0` with a `WARN` and the
+acceptance criteria to check by hand when the workers finished. `--strict` turns it into a hard
+failure (exit `2`) and also refuses to start when the config file had to be repaired (bad values
+are clamped, never silently accepted; `rorch explain` lists the repairs). `rorch doctor` is the
+exception that proves the rule: it exits `1` when any check fails, because its whole job is to be
+a preflight gate.
 
 ### Brain outage and `--no-brain`
 
@@ -133,7 +144,10 @@ Planner output is checked before dispatch (task IDs, roles, dependency reference
 and cycles). An invalid plan gets one repair request; if it is still invalid, rorch records
 `planning degraded` and continues with the same local `coder` fallback.
 `rorch run --no-brain` skips every LLM call up front and uses the same local plan, which is
-the intended mode while the brain endpoint is down.
+the intended mode while the brain endpoint is down. 2.7.0 treats it as a declared cheap lane
+rather than an outage workaround: one local `coder` task, verification left to the operator, and
+the banner prints `lane: local single-writer lane · verify = operator`. `--strict --no-brain` is
+refused (exit `2`) because there is no verdict to gate on.
 
 ### Plan from a file
 
@@ -175,7 +189,9 @@ flag, `brain unavailable` only for a real outage. `--strict` demands a verdict, 
 ### JSON output and usage
 
 `run --json` and `audit --json` emit schema version `1`: top-level `schema_version`,
-`thread_id`, `verdict`, `rounds`, `synthesis`, `usage` and `tasks`. Each task includes its
+`thread_id`, `verdict`, `fail_kind`, `rounds`, `synthesis`, `usage` and `tasks`. `fail_kind` is
+`work` (a criterion is unmet, a retry can fix it), `report` (the deliverable is done, the
+write-up is objected to) or `null` when the run has no verdict. Each task includes its
 `id`, `role`, `ok`, `output`, `output_tokens` and `reported_cost`. `trace --json` uses the
 same schema version and includes run metadata, `duration_ms`, one page of `events`, task
 states, `usage` and `next_cursor`. Event IDs are stable cursors within the local event store;
@@ -184,8 +200,10 @@ must be greater than zero. Consumers should ignore unknown fields; incompatible 
 will use a new schema version.
 
 Usage totals are sums of the output-token counts and costs reported by worker endpoints.
-`reported_cost` is not independently calculated; zero can mean that the endpoint did not
-provide cost data. `rorch status`, `run --json` and `trace --json` surface those totals.
+Token counts are the endpoints' own numbers, so they are always present where a worker ran;
+`reported_cost` is not independently calculated and is omitted (rather than printed as `0`) when
+the endpoint provided none. `rorch status`, `rorch status --usage`, `run --json` and `trace --json`
+surface those totals, grouped by verdict in `--usage`.
 
 ### MCP servers as files (mcpfs)
 

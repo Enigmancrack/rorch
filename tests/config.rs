@@ -41,6 +41,13 @@ fn title_template_is_capped_at_eighty_chars() {
 }
 
 #[test]
+fn default_round_budget_is_two() {
+    // A targeted retry round is cheap; the config default is two verify attempts
+    // and `--rounds N` (src/cli.rs) is the per-run override.
+    assert_eq!(Config::default().max_rounds, 2);
+}
+
+#[test]
 fn unknown_role_falls_back_to_explore() {
     let cfg = Config::default();
     assert_eq!(cfg.agent_for("nope"), "explore");

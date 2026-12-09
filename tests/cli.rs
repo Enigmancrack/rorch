@@ -69,6 +69,7 @@ fn explain_reports_the_effective_config_in_english() {
     let out = rorch()
         .arg("explain")
         .env("RORCH_CONFIG", &config)
+        .env_remove("RORCH_MAX_ROUNDS")
         .output()
         .unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
@@ -81,8 +82,39 @@ fn explain_reports_the_effective_config_in_english() {
     assert!(text.contains("Brain: http"), "{text}");
     assert!(text.contains("Workers: tools"), "{text}");
     assert!(
+        text.contains("Verification: max 2 round(s)"),
+        "explain must print the allowed number of rounds: {text}"
+    );
+    assert!(
         text.contains("Child sessions: kept after they finish"),
         "{text}"
+    );
+}
+
+// The round budget is one value the flag, the config and `explain` all read:
+// `--rounds N` writes `cfg.max_rounds`, and `explain` prints whatever the
+// config resolved to.
+#[test]
+fn explain_reports_the_configured_round_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.toml");
+    std::fs::write(&config, "[run]\nmax_rounds = 5\n").unwrap();
+
+    let out = rorch()
+        .arg("explain")
+        .env("RORCH_CONFIG", &config)
+        .env_remove("RORCH_MAX_ROUNDS")
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        text.contains("Verification: max 5 round(s)"),
+        "explain must print the configured budget: {text}"
     );
 }
 
@@ -644,6 +676,172 @@ async fn no_brain_behaviour_unchanged() {
     );
     assert_eq!(tasks[0]["id"], "t1", "{value}");
     assert_eq!(tasks[0]["role"], "coder", "{value}");
+}
+
+// The cheap lane is declared, not implied: `--no-brain` must say on stdout that
+// one local writer runs and the operator owns acceptance, and it must spend its
+// single round. `--strict` cannot be combined with it — there is no verdict to gate on.
+#[tokio::test]
+async fn no_brain_banner_declares_the_cheap_lane() {
+    let dir = tempfile::tempdir().unwrap();
+    let opencode = stub_opencode(dir.path());
+    let config = stub_config(dir.path(), "http://127.0.0.1:1/v1", "subagent");
+    let out = isolated(dir.path(), &config, "http://127.0.0.1:1", &opencode)
+        .args([
+            "run",
+            "one local task",
+            "--no-brain",
+            "--thread-id",
+            "nobrain2",
+        ])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(out.status.success(), "{stderr}");
+    assert!(
+        stdout.contains("local single-writer lane · verify = operator"),
+        "missing cheap-lane banner: {stdout}"
+    );
+    assert!(
+        stdout.contains("rounds: 1"),
+        "the cheap lane must spend exactly one round: {stdout}"
+    );
+}
+
+// `--strict` turns an unverified verdict into exit 2: the gate asked for a
+// verdict the brain never produced.
+#[tokio::test]
+async fn strict_with_unverified_verdict_exits_2() {
+    let dir = tempfile::tempdir().unwrap();
+    let opencode = stub_opencode(dir.path());
+    let brain = MockServer::start().await;
+    // Planning and synthesis answer normally; the verify call is refused with a
+    // non-retryable 4xx, so the run ends `unverified` without a backoff wait.
+    Mock::given(method("POST"))
+        .and(url_path("/v1/chat/completions"))
+        .and(body_string_contains("planning node"))
+        .respond_with(chat_reply(
+            r#"{"tasks":[{"id":"t1","role":"researcher","brief":"find facts","depends_on":[]}]}"#,
+        ))
+        .mount(&brain)
+        .await;
+    Mock::given(method("POST"))
+        .and(url_path("/v1/chat/completions"))
+        .and(body_string_contains("Merge the worker outputs"))
+        .respond_with(chat_reply("merged deliverable"))
+        .mount(&brain)
+        .await;
+    Mock::given(method("POST"))
+        .and(url_path("/v1/chat/completions"))
+        .and(body_string_contains("Check the deliverable"))
+        .respond_with(ResponseTemplate::new(400))
+        .mount(&brain)
+        .await;
+
+    let config = stub_config(dir.path(), &format!("{}/v1", brain.uri()), "subagent");
+    let out = isolated(dir.path(), &config, "http://127.0.0.1:1", &opencode)
+        .args([
+            "run",
+            "gate the verdict",
+            "-a",
+            "the deliverable",
+            "--strict",
+            "--thread-id",
+            "strict1",
+        ])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains("--strict: the run ended unverified"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn strict_with_no_brain_exits_2_without_dry_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let opencode = stub_opencode(dir.path());
+    let config = stub_config(dir.path(), "http://127.0.0.1:1/v1", "subagent");
+    let out = isolated(dir.path(), &config, "http://127.0.0.1:1", &opencode)
+        .args(["run", "strict cheap lane", "--strict", "--no-brain"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("--strict"), "{stderr}");
+    assert!(stderr.contains("--no-brain"), "{stderr}");
+}
+
+// The round budget is visible in the run banner and `--rounds N` overrides
+// `[run] max_rounds` (the stub config pins it to 1).
+#[tokio::test]
+async fn banner_prints_the_round_budget_and_rounds_flag_wins() {
+    let dir = tempfile::tempdir().unwrap();
+    let opencode = stub_opencode(dir.path());
+
+    let brain = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(url_path("/v1/chat/completions"))
+        .and(body_string_contains("planning node"))
+        .respond_with(chat_reply(
+            r#"{"tasks":[{"id":"t1","role":"researcher","brief":"find facts","depends_on":[]}]}"#,
+        ))
+        .mount(&brain)
+        .await;
+    Mock::given(method("POST"))
+        .and(url_path("/v1/chat/completions"))
+        .and(body_string_contains("Merge the worker outputs"))
+        .respond_with(chat_reply("merged deliverable"))
+        .mount(&brain)
+        .await;
+    Mock::given(method("POST"))
+        .and(url_path("/v1/chat/completions"))
+        .and(body_string_contains("Check the deliverable"))
+        .respond_with(chat_reply(r#"{"verdict":"pass","issues":[]}"#))
+        .mount(&brain)
+        .await;
+
+    let config = stub_config(dir.path(), &format!("{}/v1", brain.uri()), "subagent");
+    let out = isolated(dir.path(), &config, "http://127.0.0.1:1", &opencode)
+        .args([
+            "run",
+            "budget the rounds",
+            "-a",
+            "the deliverable",
+            "--rounds",
+            "3",
+            "--thread-id",
+            "rounds1",
+        ])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(out.status.success(), "{stderr}");
+    assert!(
+        stdout.contains("rounds: 3"),
+        "--rounds 3 must override [run] max_rounds = 1 in the banner: {stdout}"
+    );
+    assert!(
+        !stdout.contains("local single-writer lane"),
+        "only --no-brain declares the cheap lane: {stdout}"
+    );
+}
+
+#[test]
+fn rounds_outside_one_to_sixty_four_exits_2() {
+    for value in ["0", "65", "many"] {
+        let out = rorch()
+            .args(["run", "bad budget", "--rounds", value])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert_eq!(out.status.code(), Some(2), "{value}: {stderr}");
+        assert!(stderr.contains("--rounds"), "{value}: {stderr}");
+    }
 }
 
 #[tokio::test]
@@ -1440,5 +1638,354 @@ async fn doctor_rejects_a_root_owned_0755_state_dir_for_an_unprivileged_caller()
     assert!(
         stderr.contains("not writable"),
         "the failure was not the writability probe: {stderr}"
+    );
+}
+
+// --- status: honest usage, sweep of dead runs ------------------------------
+
+fn result_of(task: &str, tokens: i64, cost: f64) -> rorch::model::TaskResult {
+    rorch::model::TaskResult {
+        task_id: task.into(),
+        role: "coder".into(),
+        output: "done".into(),
+        ok: true,
+        tokens,
+        cost,
+        ..Default::default()
+    }
+}
+
+/// `via = "session"` exports cost 0, so `reported_cost=0.000000` would claim a
+/// free run. Tokens, however, are always known and must always print.
+#[tokio::test]
+async fn status_prints_tokens_and_only_a_cost_the_endpoint_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("runs.sqlite");
+    {
+        let store = rorch::store::Store::open(&path).await.unwrap();
+        store.upsert_run("runcost", "goal", &[]).await.unwrap();
+        store.set_phase("runcost", "done").await.unwrap();
+        store
+            .save_result("runcost", &result_of("t1", 500, 0.125))
+            .await
+            .unwrap();
+        store
+            .set_outcome("runcost", Some("pass"), 1, 0, None)
+            .await
+            .unwrap();
+
+        store.upsert_run("runsession", "goal", &[]).await.unwrap();
+        store.set_phase("runsession", "done").await.unwrap();
+        store
+            .save_result("runsession", &result_of("t1", 700, 0.0))
+            .await
+            .unwrap();
+        store
+            .set_outcome("runsession", Some("unverified"), 1, 0, None)
+            .await
+            .unwrap();
+    }
+    let out = rorch()
+        .arg("status")
+        .env("RORCH_STORE", &path)
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let line = |id: &str| {
+        text.lines()
+            .find(|line| line.starts_with(id))
+            .unwrap_or_else(|| panic!("no row for {id} in:\n{text}"))
+            .to_string()
+    };
+    let cost = line("runcost");
+    assert!(cost.contains("output_tokens=500"), "{cost}");
+    assert!(cost.contains("reported_cost=0.125000"), "{cost}");
+
+    let session = line("runsession");
+    assert!(session.contains("output_tokens=700"), "{session}");
+    assert!(
+        !session.contains("reported_cost"),
+        "a run with no reported cost must not print one: {session}"
+    );
+    assert!(
+        !text.contains("reported_cost=0.000000"),
+        "cost 0 is unknown, not free:\n{text}"
+    );
+}
+
+/// `status --usage` must add up to the same totals the per-run view shows, and a
+/// retry must count as a result row, not as a second task.
+#[tokio::test]
+async fn status_usage_rolls_up_tokens_per_run_and_per_verdict() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("runs.sqlite");
+    {
+        let store = rorch::store::Store::open(&path).await.unwrap();
+        store.upsert_run("usagepass", "goal", &[]).await.unwrap();
+        store
+            .save_tasks(
+                "usagepass",
+                0,
+                &[
+                    rorch::model::Task::work("t1", "coder", "one"),
+                    rorch::model::Task::work("t2", "coder", "two"),
+                ],
+            )
+            .await
+            .unwrap();
+        for (task, tokens) in [("t1", 100), ("t2", 50), ("t1", 25)] {
+            store
+                .save_result("usagepass", &result_of(task, tokens, 0.0))
+                .await
+                .unwrap();
+        }
+        store.set_phase("usagepass", "done").await.unwrap();
+        store
+            .set_outcome("usagepass", Some("pass"), 1, 0, None)
+            .await
+            .unwrap();
+
+        store
+            .upsert_run("usageunverified", "goal", &[])
+            .await
+            .unwrap();
+        store
+            .save_tasks(
+                "usageunverified",
+                0,
+                &[rorch::model::Task::work("t1", "coder", "one")],
+            )
+            .await
+            .unwrap();
+        store
+            .save_result("usageunverified", &result_of("t1", 40, 0.0))
+            .await
+            .unwrap();
+        store.set_phase("usageunverified", "done").await.unwrap();
+        store
+            .set_outcome("usageunverified", Some("unverified"), 1, 0, None)
+            .await
+            .unwrap();
+    }
+    let out = rorch()
+        .args(["status", "--usage"])
+        .env("RORCH_STORE", &path)
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        text.contains(
+            "USAGE (sums of stored results; a blank cost means the endpoint reported none)"
+        ),
+        "{text}"
+    );
+    let row = |id: &str| {
+        text.lines()
+            .find(|line| line.trim_start().starts_with(id))
+            .unwrap_or_else(|| panic!("no row for {id} in:\n{text}"))
+            .to_string()
+    };
+    let pass = row("usagepass");
+    assert!(pass.contains("175"), "{pass}");
+    assert!(pass.trim_end().ends_with('-'), "cost cell: {pass}");
+    assert!(row("usageunverified").contains("40"), "{text}");
+
+    assert!(text.contains("by verdict"), "{text}");
+    let total = text
+        .lines()
+        .find(|line| line.trim_start().starts_with("total"))
+        .expect("total row");
+    // runs, tasks, results, tokens — a retry is a result, not a task.
+    let cells: Vec<&str> = total.split_whitespace().collect();
+    assert_eq!(cells[1], "2", "{total}");
+    assert_eq!(cells[2], "3", "{total}");
+    assert_eq!(cells[3], "4", "{total}");
+    assert_eq!(cells[4], "215", "{total}");
+}
+
+/// The flag pair changes what the subcommand means, so it must not be accepted
+/// together.
+#[test]
+fn status_usage_conflicts_with_stale() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = rorch()
+        .args(["status", "--usage", "--stale"])
+        .env("RORCH_STORE", dir.path().join("runs.sqlite"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("cannot be used with"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// `status` closes out corpses before listing: a run stuck in `dispatch` since a
+/// killed process must read as `abandoned`, and the run next to it that
+/// heartbeat a minute ago must stay live.
+#[tokio::test]
+async fn status_sweeps_a_dead_run_and_spares_a_live_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("runs.sqlite");
+    {
+        let store = rorch::store::Store::open(&path).await.unwrap();
+        for id in ["deadrun", "liverun"] {
+            store.upsert_run(id, "goal", &[]).await.unwrap();
+            store.set_phase(id, "dispatch").await.unwrap();
+            store
+                .save_tasks(id, 0, &[rorch::model::Task::work("t1", "coder", "work")])
+                .await
+                .unwrap();
+        }
+        // A run that already reached a verdict is terminal, however old it is:
+        // the sweep must not resurrect it as `abandoned`.
+        store.upsert_run("finished", "goal", &[]).await.unwrap();
+        store.set_phase("finished", "done").await.unwrap();
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute(
+            "UPDATE runs SET updated_at = updated_at - 7200000 WHERE id IN ('deadrun', 'finished')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE runs SET updated_at = updated_at - 60000 WHERE id = 'liverun'",
+            [],
+        )
+        .unwrap();
+    }
+    let out = rorch()
+        .arg("status")
+        .env("RORCH_STORE", &path)
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(
+        err.contains("[rorch] abandoned deadrun: process died"),
+        "the run must be reported when the sweep closes it: {err}"
+    );
+    let dead = text
+        .lines()
+        .find(|line| line.starts_with("deadrun"))
+        .expect("dead run row");
+    assert!(dead.contains("abandoned"), "{dead}");
+    assert!(dead.contains("process died"), "{dead}");
+    let live = text
+        .lines()
+        .find(|line| line.starts_with("liverun"))
+        .expect("live run row");
+    assert!(live.contains("dispatch"), "{live}");
+    let finished = text
+        .lines()
+        .find(|line| line.starts_with("finished"))
+        .expect("finished run row");
+    assert!(
+        finished.contains("done"),
+        "a run with a verdict is never swept: {finished}"
+    );
+
+    let store = rorch::store::Store::open(&path).await.unwrap();
+    assert_eq!(
+        store.load_run("deadrun").await.unwrap().unwrap().phase,
+        "abandoned"
+    );
+    assert_eq!(
+        store.load_run("liverun").await.unwrap().unwrap().phase,
+        "dispatch"
+    );
+    assert_eq!(
+        store.load_run("finished").await.unwrap().unwrap().phase,
+        "done"
+    );
+}
+
+/// An empty ledger is not an error and must not print a header with no rows
+/// under it: `status --usage` says exactly what the plain view says.
+#[test]
+fn status_usage_on_an_empty_ledger_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = rorch()
+        .args(["status", "--usage"])
+        .env("RORCH_STORE", dir.path().join("runs.sqlite"))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(text.trim(), "no runs yet", "{text}");
+    assert!(!text.contains("by verdict"), "{text}");
+}
+
+/// `status --usage` must sweep like the plain view does: a run whose process
+/// died is listed as `abandoned` with its stored tokens intact, not as live work.
+#[tokio::test]
+async fn status_usage_sweeps_a_dead_run_before_listing_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("runs.sqlite");
+    {
+        let store = rorch::store::Store::open(&path).await.unwrap();
+        store.upsert_run("corpse", "goal", &[]).await.unwrap();
+        store.set_phase("corpse", "dispatch").await.unwrap();
+        store
+            .save_tasks(
+                "corpse",
+                0,
+                &[rorch::model::Task::work("t1", "coder", "work")],
+            )
+            .await
+            .unwrap();
+        store
+            .save_result("corpse", &result_of("t1", 700, 0.0))
+            .await
+            .unwrap();
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute(
+            "UPDATE runs SET updated_at = updated_at - 7200000 WHERE id = 'corpse'",
+            [],
+        )
+        .unwrap();
+    }
+    let out = rorch()
+        .args(["status", "--usage"])
+        .env("RORCH_STORE", &path)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("abandoned corpse"),
+        "the sweep must report what it closed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8_lossy(&out.stdout);
+    let row = text
+        .lines()
+        .find(|line| line.trim_start().starts_with("corpse"))
+        .unwrap_or_else(|| panic!("no row for corpse in:\n{text}"));
+    assert!(row.contains("abandoned"), "{row}");
+    assert!(row.contains("700"), "tokens survive the sweep: {row}");
+
+    let store = rorch::store::Store::open(&path).await.unwrap();
+    assert_eq!(
+        store.load_run("corpse").await.unwrap().unwrap().phase,
+        "abandoned"
     );
 }

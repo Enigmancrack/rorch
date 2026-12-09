@@ -1,11 +1,13 @@
 //! Durable state: runs, tasks, results, events. One writer, WAL, no blob checkpoints.
 
+use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use rusqlite::{OptionalExtension, params};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use tokio_rusqlite::Connection;
 
 use crate::model::{RunState, Task, TaskResult};
@@ -22,6 +24,7 @@ CREATE TABLE IF NOT EXISTS runs (
     consults INTEGER NOT NULL DEFAULT 0,
     synthesis TEXT NOT NULL DEFAULT '',
     error TEXT,
+    goal_hash TEXT NOT NULL DEFAULT '',
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
 );
@@ -89,6 +92,57 @@ pub struct Usage {
     pub reported_cost: f64,
 }
 
+/// One run's spend for `rorch status --usage`: the totals `usage` reports plus
+/// how many tasks the run planned and how many result rows it recorded.
+#[derive(Debug, Clone, Serialize)]
+pub struct RunUsage {
+    pub id: String,
+    pub phase: String,
+    pub verdict: Option<String>,
+    pub output_tokens: i64,
+    pub reported_cost: f64,
+    pub tasks: i64,
+    pub results: i64,
+}
+
+/// Spend rolled up per verdict. `None` is a run that has no verdict yet.
+#[derive(Debug, Clone, Serialize)]
+pub struct VerdictUsage {
+    pub verdict: Option<String>,
+    pub runs: i64,
+    pub tasks: i64,
+    pub results: i64,
+    pub output_tokens: i64,
+    pub reported_cost: f64,
+}
+
+/// Roll `usage_rows` up per verdict, keeping first-seen order so the most
+/// recently touched verdict prints first. Summing rows (instead of a second
+/// SQL aggregate) keeps the rollup equal to the per-run figures by construction.
+pub fn sum_by_verdict(rows: &[RunUsage]) -> Vec<VerdictUsage> {
+    let mut out: Vec<VerdictUsage> = Vec::new();
+    for row in rows {
+        match out.iter_mut().find(|slot| slot.verdict == row.verdict) {
+            Some(slot) => {
+                slot.runs += 1;
+                slot.tasks += row.tasks;
+                slot.results += row.results;
+                slot.output_tokens += row.output_tokens;
+                slot.reported_cost += row.reported_cost;
+            }
+            None => out.push(VerdictUsage {
+                verdict: row.verdict.clone(),
+                runs: 1,
+                tasks: row.tasks,
+                results: row.results,
+                output_tokens: row.output_tokens,
+                reported_cost: row.reported_cost,
+            }),
+        }
+    }
+    out
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct EventRow {
     pub id: i64,
@@ -137,6 +191,66 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+/// SHA-256 of `data`, lowercase hex. A thin wrapper over [`Sha256::digest`]
+/// keeps one stable entry point for the goal fingerprint; `tests/store_bus.rs`
+/// pins the output to FIPS 180-4 vectors.
+fn sha256_hex(data: &[u8]) -> String {
+    let digest = Sha256::digest(data);
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        // Writing to a `String` cannot fail.
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// Trim and collapse every run of whitespace to one space, so a goal pasted
+/// with different indentation or line wrapping fingerprints the same.
+fn normalize_goal_text(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Fingerprint of a run's intent: SHA-256 over the normalized goal followed by
+/// every acceptance criterion, separated by a unit separator so no pair of
+/// (goal, criteria) can collide by concatenation. Criterion order is part of
+/// the identity — a different order is a different run.
+pub fn goal_hash(goal: &str, acceptance: &[String]) -> String {
+    let mut canonical = normalize_goal_text(goal);
+    for criterion in acceptance {
+        canonical.push('\u{1f}');
+        canonical.push_str(&normalize_goal_text(criterion));
+    }
+    sha256_hex(canonical.as_bytes())
+}
+
+/// An earlier run with the same [`goal_hash`]. The ledger already holds
+/// duplicates; `run` reports them instead of silently paying for the work again.
+#[derive(Debug, Clone, Serialize)]
+pub struct PriorGoal {
+    pub id: String,
+    pub verdict: Option<String>,
+    pub phase: String,
+    pub created_at: i64,
+}
+
+impl PriorGoal {
+    /// One line, stderr-shaped: `run` prints it verbatim so the tests can pin
+    /// the wording without going through the binary.
+    pub fn warning(&self) -> String {
+        let verdict = self.verdict.as_deref().unwrap_or("none");
+        format!(
+            "WARN: same goal already run as {} (verdict: {verdict}, phase: {}); pass --force to silence",
+            self.id, self.phase
+        )
+    }
+}
+
+/// How long a run may stay in an in-progress phase without a heartbeat before
+/// its process counts as dead. 30 minutes matches the default `run.task_timeout`
+/// (1800 s): a worker that is still working is never mistaken for a corpse, and
+/// a run whose engine was SIGKILLed or whose terminal was closed is closed out.
+pub const STALE_GRACE_MS: i64 = 30 * 60 * 1000;
+
 fn ensure_column(
     conn: &rusqlite::Connection,
     table: &str,
@@ -159,6 +273,36 @@ fn ensure_column(
         ))?;
     }
     tx.commit()
+}
+
+/// Fill `goal_hash` for rows written before the column existed. Idempotent:
+/// only rows with an empty hash are computed, so a second open writes nothing,
+/// and no other column is touched. A row whose acceptance JSON is corrupt keeps
+/// the empty hash instead of hiding data that `load_run` refuses to read.
+fn backfill_goal_hashes(conn: &rusqlite::Connection) -> rusqlite::Result<usize> {
+    let rows: Vec<(String, String, String)> = {
+        let mut stmt =
+            conn.prepare("SELECT id, goal, acceptance FROM runs WHERE goal_hash = ''")?;
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    let mut filled = 0;
+    let tx = conn.unchecked_transaction()?;
+    for (id, goal, acceptance) in rows {
+        let Ok(criteria) = serde_json::from_str::<Vec<String>>(&acceptance) else {
+            continue;
+        };
+        let hash = goal_hash(&goal, &criteria);
+        filled += tx.execute(
+            "UPDATE runs SET goal_hash=?2 WHERE id=?1 AND goal_hash=''",
+            params![id, hash],
+        )?;
+    }
+    tx.commit()?;
+    Ok(filled)
 }
 
 /// Read, check and (only when the DB is older) move the schema version.
@@ -193,7 +337,12 @@ impl Store {
             c.execute_batch(SCHEMA)?;
             ensure_column(c, "runs", "round", "INTEGER NOT NULL DEFAULT 0")?;
             ensure_column(c, "runs", "synthesis", "TEXT NOT NULL DEFAULT ''")?;
+            ensure_column(c, "runs", "goal_hash", "TEXT NOT NULL DEFAULT ''")?;
             migrate(c)?;
+            // The index needs the column, so it is created after the migration
+            // step instead of inside `SCHEMA` (which runs on old databases too).
+            c.execute_batch("CREATE INDEX IF NOT EXISTS idx_runs_goal_hash ON runs(goal_hash)")?;
+            backfill_goal_hashes(c)?;
             Ok::<(), rusqlite::Error>(())
         })
         .await
@@ -216,22 +365,75 @@ impl Store {
     }
 
     pub async fn upsert_run(&self, id: &str, goal: &str, acceptance: &[String]) -> Result<()> {
+        let hash = if goal.trim().is_empty() {
+            String::new()
+        } else {
+            goal_hash(goal, acceptance)
+        };
         let acceptance = serde_json::to_string(acceptance)?;
         let id = id.to_string();
         let goal = goal.to_string();
         self.conn
             .call(move |c| {
                 let now = now_ms();
+                // `goal_hash` follows the goal that created the row: an empty
+                // goal (a resume of an unknown run) never clears a stored hash.
                 c.execute(
-                    "INSERT INTO runs (id, goal, acceptance, created_at, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?4)
-                     ON CONFLICT(id) DO UPDATE SET updated_at=?4",
-                    params![id, goal, acceptance, now],
+                    "INSERT INTO runs (id, goal, acceptance, goal_hash, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?5)
+                     ON CONFLICT(id) DO UPDATE SET
+                         updated_at=?5,
+                         goal=CASE WHEN excluded.goal='' THEN runs.goal ELSE excluded.goal END,
+                         goal_hash=CASE
+                             WHEN excluded.goal_hash='' THEN runs.goal_hash
+                             ELSE excluded.goal_hash
+                         END",
+                    params![id, goal, acceptance, hash, now],
                 )?;
                 Ok::<(), rusqlite::Error>(())
             })
             .await?;
         Ok(())
+    }
+
+    /// Earlier runs whose normalized goal + acceptance fingerprint is `hash`,
+    /// newest first, skipping the run that is starting now. Drives the `run`
+    /// warning: the ledger already holds 2–3 copies of some goals and nothing
+    /// used to say so.
+    pub async fn prior_goals(
+        &self,
+        hash: &str,
+        exclude: &str,
+        limit: usize,
+    ) -> Result<Vec<PriorGoal>> {
+        if hash.is_empty() {
+            return Ok(Vec::new());
+        }
+        let hash = hash.to_string();
+        let exclude = exclude.to_string();
+        let rows = self
+            .conn
+            .call(move |c| {
+                let mut stmt = c.prepare(
+                    "SELECT id, verdict, phase, created_at FROM runs
+                     WHERE goal_hash=?1 AND id<>?2
+                     ORDER BY created_at DESC, id DESC
+                     LIMIT ?3",
+                )?;
+                let rows = stmt
+                    .query_map(params![hash, exclude, limit as i64], |r| {
+                        Ok(PriorGoal {
+                            id: r.get(0)?,
+                            verdict: r.get(1)?,
+                            phase: r.get(2)?,
+                            created_at: r.get(3)?,
+                        })
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok::<_, rusqlite::Error>(rows)
+            })
+            .await?;
+        Ok(rows)
     }
 
     pub async fn set_phase(&self, run: &str, phase: &str) -> Result<()> {
@@ -392,6 +594,12 @@ impl Store {
                      WHERE run_id=?1 AND round=?2 AND id=?3",
                     params![run, round, id, status, session],
                 )?;
+                // Heartbeat: a live run keeps `updated_at` fresh, so the stale
+                // sweep can tell a working engine from a dead one.
+                c.execute(
+                    "UPDATE runs SET updated_at=?2 WHERE id=?1",
+                    params![run, now_ms()],
+                )?;
                 Ok::<(), rusqlite::Error>(())
             })
             .await?;
@@ -420,6 +628,11 @@ impl Store {
                         r.tokens,
                         now_ms()
                     ],
+                )?;
+                // Heartbeat, see `set_task_status`.
+                c.execute(
+                    "UPDATE runs SET updated_at=?2 WHERE id=?1",
+                    params![run, now_ms()],
                 )?;
                 Ok::<(), rusqlite::Error>(())
             })
@@ -577,7 +790,40 @@ impl Store {
         Ok(rows)
     }
 
+    /// Successful results of one round, oldest first: the work a retry must not
+    /// repeat. Later attempts of the same task win, so a task that was re-run
+    /// after an answered question is carried in its final form.
+    pub async fn ok_results(&self, run: &str, round: u32) -> Result<Vec<TaskResult>> {
+        let mut latest: Vec<TaskResult> = Vec::new();
+        for result in self.load_results(run, round).await? {
+            if !result.ok {
+                continue;
+            }
+            match latest
+                .iter_mut()
+                .find(|existing| existing.task_id == result.task_id)
+            {
+                Some(existing) => *existing = result,
+                None => latest.push(result),
+            }
+        }
+        Ok(latest)
+    }
+
     pub async fn list_runs(&self, limit: usize) -> Result<Vec<RunMeta>> {
+        self.list_runs_in_phase(limit, None).await
+    }
+
+    /// Only the runs a sweep marked `abandoned` (their process died).
+    pub async fn abandoned_runs(&self, limit: usize) -> Result<Vec<RunMeta>> {
+        self.list_runs_in_phase(limit, Some("abandoned")).await
+    }
+
+    async fn list_runs_in_phase(
+        &self,
+        limit: usize,
+        phase: Option<&'static str>,
+    ) -> Result<Vec<RunMeta>> {
         let rows = self
             .conn
             .call(move |c| {
@@ -586,11 +832,12 @@ impl Store {
                             COALESCE(SUM(results.tokens), 0),
                             COALESCE(SUM(results.cost), 0)
                      FROM runs LEFT JOIN results ON results.run_id = runs.id
+                     WHERE (?2 IS NULL OR runs.phase = ?2)
                      GROUP BY runs.id
                      ORDER BY updated_at DESC LIMIT ?1",
                 )?;
                 let rows = stmt
-                    .query_map(params![limit as i64], |r| {
+                    .query_map(params![limit as i64, phase], |r| {
                         Ok(RunMeta {
                             id: r.get(0)?,
                             phase: r.get(1)?,
@@ -630,6 +877,44 @@ impl Store {
         Ok(usage)
     }
 
+    /// Every run's spend, newest first, for `rorch status --usage`. The token
+    /// and cost totals come from `usage`, so this view cannot drift from what
+    /// `run --json` reports for a single run.
+    pub async fn usage_rows(&self, limit: usize) -> Result<Vec<RunUsage>> {
+        let mut rows = Vec::new();
+        for meta in self.list_runs(limit).await? {
+            let usage = self.usage(&meta.id).await?;
+            let (tasks, results) = self.task_counts(&meta.id).await?;
+            rows.push(RunUsage {
+                id: meta.id,
+                phase: meta.phase,
+                verdict: meta.verdict,
+                output_tokens: usage.output_tokens,
+                reported_cost: usage.reported_cost,
+                tasks,
+                results,
+            });
+        }
+        Ok(rows)
+    }
+
+    /// Planned task rows and recorded result rows of one run, both across rounds.
+    async fn task_counts(&self, run: &str) -> Result<(i64, i64)> {
+        let run = run.to_string();
+        let counts = self
+            .conn
+            .call(move |c| {
+                c.query_row(
+                    "SELECT (SELECT COUNT(*) FROM tasks WHERE run_id=?1),
+                            (SELECT COUNT(*) FROM results WHERE run_id=?1)",
+                    params![run],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+            })
+            .await?;
+        Ok(counts)
+    }
+
     pub async fn add_event(
         &self,
         run: &str,
@@ -651,6 +936,11 @@ impl Store {
                     "INSERT INTO events (run_id, ts, phase, level, task_id, message, data)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                     params![run, now_ms(), phase, level, task_id, message, data],
+                )?;
+                // Heartbeat, see `set_task_status`.
+                c.execute(
+                    "UPDATE runs SET updated_at=?2 WHERE id=?1",
+                    params![run, now_ms()],
                 )?;
                 Ok::<(), rusqlite::Error>(())
             })
@@ -803,6 +1093,60 @@ impl Store {
             })
             .await?;
         Ok(rows)
+    }
+
+    /// Close out runs whose process died. A run is swept when it still sits in
+    /// an in-progress phase (`new`, `plan`, `dispatch`, `synth`, `verify`) and
+    /// nothing has touched it for `grace_ms` — the ledger's heartbeat is
+    /// `runs.updated_at`, which every phase change, task status, result and event
+    /// refreshes, so a live engine can never be swept out from under itself.
+    ///
+    /// Nothing is deleted: the phase becomes `abandoned` and the reason is stored
+    /// in `error`, so `resume` still finds the tasks and results exactly as the
+    /// dead process left them. Returns the ids that were flipped.
+    pub async fn sweep_stale(&self, grace_ms: i64) -> Result<Vec<String>> {
+        let cutoff = now_ms().saturating_sub(grace_ms.max(0));
+        let abandoned = self
+            .conn
+            .call(move |c| {
+                let ids: Vec<String> = {
+                    let mut stmt = c.prepare(
+                        "SELECT id FROM runs
+                         WHERE phase IN ('new', 'plan', 'dispatch', 'synth', 'verify')
+                           AND updated_at <= ?1
+                         ORDER BY updated_at",
+                    )?;
+                    stmt.query_map(params![cutoff], |r| r.get(0))?
+                        .collect::<rusqlite::Result<Vec<String>>>()?
+                };
+                if ids.is_empty() {
+                    return Ok::<_, rusqlite::Error>(ids);
+                }
+                let now = now_ms();
+                let tx = c.transaction()?;
+                for id in &ids {
+                    tx.execute(
+                        "UPDATE runs SET phase='abandoned', error='process died', updated_at=?2
+                         WHERE id=?1",
+                        params![id, now],
+                    )?;
+                }
+                tx.commit()?;
+                Ok::<_, rusqlite::Error>(ids)
+            })
+            .await?;
+        for id in &abandoned {
+            self.add_event(
+                id,
+                "abandoned",
+                "warn",
+                None,
+                "abandoned: process died",
+                None,
+            )
+            .await?;
+        }
+        Ok(abandoned)
     }
 
     pub async fn prune(&self, keep_days: u64) -> Result<usize> {

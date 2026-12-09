@@ -62,12 +62,16 @@ State at runtime: `~/.local/share/rorch/runs.sqlite` (runs, tasks, results, even
 5. Resume must never re-dispatch a finished task, and never send two workers to the same
    thread id.
 6. SIGINT/SIGTERM interrupts every live child session and stores the run as `cancelled`.
-7. Exit codes are stable: `0` command ran, `1` infrastructure error, `2` bad usage.
-   `doctor` is the exception that proves the rule: it exits 1 when any check fails, because its
-   whole job is to be a preflight gate.
+7. Exit codes are stable: `0` command ran (a work fail included), `1` infrastructure error,
+   `2` bad usage or a `--strict` gate with nothing to gate on, `3` a report fail (the work is
+   done and the verifier objects to the write-up). `doctor` is the exception that proves the
+   rule: it exits 1 when any check fails, because its whole job is to be a preflight gate.
 8. Config is never silently repaired: `normalize` records every clamp into `Config::problems`,
    and `--strict` refuses to run while that list is non-empty. An unverified verdict stays exit
-   0 (workers finished, nobody could confirm the result) unless `--strict` is passed.
+   0 (workers finished, nobody could confirm the result); `--strict` turns it into exit `2`, not
+   `1` — the run is a usage outcome, and scripts already branch on `2` for a refused gate. A
+   report fail is exit `3`, kept distinct from both so a caller can tell "work is done, the
+   write-up is objected to" apart without parsing stderr.
 
 ## Conventions
 

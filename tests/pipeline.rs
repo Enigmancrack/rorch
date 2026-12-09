@@ -13,7 +13,7 @@ use rorch::brain::{Brain, DisabledBrain};
 use rorch::bus::Bus;
 use rorch::engine::Engine;
 use rorch::executors::Worker;
-use rorch::model::Task;
+use rorch::model::{RunState, Task, TaskResult};
 use rorch::store::Store;
 
 use common::{StubBrain, StubWorker};
@@ -200,7 +200,25 @@ async fn failed_verification_replans_once() {
 
     assert_eq!(state.verdict.as_deref(), Some("fail"));
     assert_eq!(state.rounds, 2);
-    assert_eq!(state.results.len(), 1, "replan clears the previous round");
+    assert_eq!(
+        worker.runs.load(Ordering::SeqCst),
+        2,
+        "round 0 dispatched t1, round 1 dispatched only its deconflicted copy"
+    );
+    let retry: Vec<(&str, bool)> = state
+        .results
+        .iter()
+        .filter(|result| result.round == 1)
+        .map(|result| (result.task_id.as_str(), result.ok))
+        .collect();
+    assert!(
+        retry.contains(&("t1", true)),
+        "completed work is carried into the retry round as done: {retry:?}"
+    );
+    assert!(
+        retry.contains(&("t1-r1", true)),
+        "a plan that reuses a completed id is dispatched under a fresh id: {retry:?}"
+    );
     let _ = brain_for_assert;
 }
 
@@ -763,5 +781,556 @@ async fn no_brain_runs_the_local_plan_without_llm_calls() {
     assert!(
         events.iter().any(|line| line.contains("--no-brain")),
         "the log must say the brain was disabled: {events:?}"
+    );
+}
+
+struct RecordingWorker {
+    ids: Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl Worker for RecordingWorker {
+    async fn run(&self, task: &Task, state: &RunState) -> TaskResult {
+        self.ids.lock().await.push(task.id.clone());
+        TaskResult {
+            task_id: task.id.clone(),
+            role: task.role.clone(),
+            output: format!("output for {}", task.id),
+            ok: true,
+            round: state.rounds,
+            tokens: 10,
+            cost: 0.5,
+            session_id: None,
+        }
+    }
+}
+
+#[tokio::test]
+async fn failed_verify_retries_only_the_open_objection_and_reuses_completed_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = common::test_cfg(dir.path());
+    let bus = Arc::new(
+        Bus::open("run-reuse", &dir.path().join("bus.sqlite"))
+            .await
+            .unwrap(),
+    );
+    let brain = Arc::new(common::FakeBrain::new(
+        json!({"tasks":[
+            {"id":"t1","role":"researcher","brief":"find facts","depends_on":[]},
+            {"id":"t2","role":"coder","brief":"write code","depends_on":[]}
+        ]}),
+        json!({"tasks":[
+            {"id":"fix-evidence","role":"tester","brief":"add the missing evidence","depends_on":[]}
+        ]}),
+        vec![
+            ("fail", "the deliverable has no test evidence"),
+            ("pass", ""),
+        ],
+    ));
+    let worker = Arc::new(RecordingWorker {
+        ids: Mutex::new(Vec::new()),
+    });
+    let store = Store::in_memory().await.unwrap();
+    let worker_trait: Arc<dyn Worker> = worker.clone();
+    let engine = Engine::new(
+        cfg.clone(),
+        store.clone(),
+        bus,
+        Arc::new(Api::new(&cfg).unwrap()),
+        brain.clone(),
+        worker_trait,
+        Arc::new(Mutex::new(HashSet::new())),
+        false,
+    );
+
+    let state = engine
+        .run("build a thing", &["it works".into()], "run-reuse", false)
+        .await
+        .expect("run");
+
+    // Round 0 dispatched both tasks; round 1 dispatched only the remediation task.
+    let mut dispatched = worker.ids.lock().await.clone();
+    dispatched.sort();
+    assert_eq!(
+        dispatched,
+        vec![
+            "fix-evidence".to_string(),
+            "t1".to_string(),
+            "t2".to_string()
+        ],
+        "completed tasks must never be sent to a worker again"
+    );
+    assert_eq!(state.verdict.as_deref(), Some("pass"));
+    assert_eq!(state.rounds, 2);
+
+    let retry: HashSet<&str> = state
+        .results
+        .iter()
+        .filter(|result| result.round == 1)
+        .map(|result| result.task_id.as_str())
+        .collect();
+    assert_eq!(
+        retry,
+        HashSet::from(["t1", "t2", "fix-evidence"]),
+        "carried results count as done in the retry round"
+    );
+    for id in ["t1", "t2"] {
+        let carried = state
+            .results
+            .iter()
+            .find(|result| result.round == 1 && result.task_id == id)
+            .expect("carried result");
+        assert!(carried.ok);
+        assert_eq!(carried.tokens, 0, "a reused result is not billed again");
+        assert_eq!(carried.cost, 0.0);
+    }
+    assert_eq!(
+        store.usage("run-reuse").await.unwrap().output_tokens,
+        30,
+        "tokens are counted once per dispatch (3 x 10), never once per round"
+    );
+
+    let prompts = brain.prompts.lock().await.clone();
+    let first_plan = prompts
+        .iter()
+        .find(|prompt| prompt.contains("planning node"))
+        .expect("initial plan prompt");
+    assert!(
+        !first_plan.contains("WORK ALREADY COMPLETED"),
+        "the first round has nothing to reuse"
+    );
+    let retry_plan = prompts
+        .iter()
+        .find(|prompt| prompt.contains("WORK ALREADY COMPLETED"))
+        .expect("retry plan prompt");
+    assert!(retry_plan.contains("PREVIOUS ATTEMPT FAILED VERIFICATION"));
+    assert!(retry_plan.contains("the deliverable has no test evidence"));
+    assert!(retry_plan.contains("- t1 (researcher): output for t1"));
+    assert!(retry_plan.contains("- t2 (coder): output for t2"));
+    assert!(retry_plan.contains("Do NOT repeat this work"));
+
+    let retry_synthesis = prompts
+        .iter()
+        .rfind(|prompt| prompt.contains("Merge the worker outputs"))
+        .expect("retry synthesis prompt");
+    assert!(retry_synthesis.contains("output for t1"));
+    assert!(retry_synthesis.contains("output for fix-evidence"));
+}
+
+/// A retry plan that names a task after work already carried forward would be
+/// dead on arrival: `ready_batch` counts a carried id as done, so the task would
+/// be planned and never dispatched. The engine renames it and runs it.
+#[tokio::test]
+async fn a_retry_plan_reusing_a_completed_id_is_renamed_and_still_dispatched() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = common::test_cfg(dir.path());
+    let bus = Arc::new(
+        Bus::open("run-rename", &dir.path().join("bus.sqlite"))
+            .await
+            .unwrap(),
+    );
+    let brain = Arc::new(common::FakeBrain::new(
+        json!({"tasks":[{"id":"t1","role":"researcher","brief":"find facts","depends_on":[]}]}),
+        // The retry names the carry-forward id again instead of a fresh one.
+        json!({"tasks":[{"id":"t1","role":"tester","brief":"recheck the evidence","depends_on":[]}]}),
+        vec![("fail", "the evidence is stale"), ("pass", "")],
+    ));
+    let worker = Arc::new(RecordingWorker {
+        ids: Mutex::new(Vec::new()),
+    });
+    let store = Store::in_memory().await.unwrap();
+    let worker_trait: Arc<dyn Worker> = worker.clone();
+    let engine = Engine::new(
+        cfg.clone(),
+        store.clone(),
+        bus,
+        Arc::new(Api::new(&cfg).unwrap()),
+        brain,
+        worker_trait,
+        Arc::new(Mutex::new(HashSet::new())),
+        false,
+    );
+
+    let state = engine
+        .run("build a thing", &["it works".into()], "run-rename", false)
+        .await
+        .expect("run");
+
+    let mut dispatched = worker.ids.lock().await.clone();
+    dispatched.sort();
+    assert_eq!(
+        dispatched,
+        vec!["t1".to_string(), "t1-r1".to_string()],
+        "the renamed remediation task must reach a worker"
+    );
+    assert_eq!(state.verdict.as_deref(), Some("pass"));
+    assert_eq!(state.rounds, 2);
+    let renamed = state
+        .results
+        .iter()
+        .find(|result| result.task_id == "t1-r1")
+        .expect("renamed task result");
+    assert!(renamed.ok);
+    assert_eq!(renamed.round, 1);
+    assert!(
+        store
+            .events("run-rename", 100)
+            .await
+            .unwrap()
+            .iter()
+            .any(|line| line.contains("reuses the id of a carried result")),
+        "the rename must be visible in the run log"
+    );
+}
+
+/// Only successful work is carried forward. A task that failed was never
+/// delivered, so the retry plan may name it again and it must reach a worker a
+/// second time — while the plan prompt is told about the successful sibling only.
+struct FailOnceWorker {
+    ids: Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl Worker for FailOnceWorker {
+    async fn run(&self, task: &Task, state: &RunState) -> TaskResult {
+        self.ids.lock().await.push(task.id.clone());
+        let ok = !(task.id == "t2" && state.round == 0);
+        TaskResult {
+            task_id: task.id.clone(),
+            role: task.role.clone(),
+            output: format!("output for {} (round {})", task.id, state.round),
+            ok,
+            round: state.round,
+            tokens: 10,
+            cost: 0.5,
+            session_id: None,
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_failed_task_is_not_carried_and_runs_again_when_the_retry_plans_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = common::test_cfg(dir.path());
+    let bus = Arc::new(
+        Bus::open("run-failed", &dir.path().join("bus.sqlite"))
+            .await
+            .unwrap(),
+    );
+    let brain = Arc::new(common::FakeBrain::new(
+        json!({"tasks":[
+            {"id":"t1","role":"researcher","brief":"find facts","depends_on":[]},
+            {"id":"t2","role":"coder","brief":"write code","depends_on":[]}
+        ]}),
+        json!({"tasks":[
+            {"id":"t2","role":"coder","brief":"write code that compiles","depends_on":[]}
+        ]}),
+        vec![("fail", "the code does not compile"), ("pass", "")],
+    ));
+    let worker = Arc::new(FailOnceWorker {
+        ids: Mutex::new(Vec::new()),
+    });
+    let store = Store::in_memory().await.unwrap();
+    let worker_trait: Arc<dyn Worker> = worker.clone();
+    let engine = Engine::new(
+        cfg.clone(),
+        store.clone(),
+        bus,
+        Arc::new(Api::new(&cfg).unwrap()),
+        brain.clone(),
+        worker_trait,
+        Arc::new(Mutex::new(HashSet::new())),
+        false,
+    );
+
+    let state = engine
+        .run("build a thing", &["it works".into()], "run-failed", false)
+        .await
+        .expect("run");
+
+    let mut dispatched = worker.ids.lock().await.clone();
+    dispatched.sort();
+    assert_eq!(
+        dispatched,
+        vec!["t1".to_string(), "t2".to_string(), "t2".to_string()],
+        "the failed task is not carried, so the retry dispatches it again"
+    );
+    assert_eq!(state.rounds, 2);
+    assert_eq!(state.verdict.as_deref(), Some("pass"));
+
+    let retry: HashSet<(&str, i64)> = state
+        .results
+        .iter()
+        .filter(|result| result.round == 1)
+        .map(|result| (result.task_id.as_str(), result.tokens))
+        .collect();
+    assert_eq!(
+        retry,
+        HashSet::from([("t1", 0), ("t2", 10)]),
+        "only the successful task is carried, and it is not billed twice"
+    );
+    assert_eq!(
+        store.usage("run-failed").await.unwrap().output_tokens,
+        30,
+        "two dispatches of t2 and one of t1: the carried copy costs nothing"
+    );
+
+    let prompts = brain.prompts.lock().await.clone();
+    let retry_plan = prompts
+        .iter()
+        .find(|prompt| prompt.contains("WORK ALREADY COMPLETED"))
+        .expect("retry plan prompt");
+    assert!(
+        retry_plan.contains("- t1 (researcher): output for t1 (round 0)"),
+        "the retry plan must see the completed sibling: {retry_plan}"
+    );
+    assert!(
+        !retry_plan.contains("output for t2"),
+        "a failed task is not completed work: {retry_plan}"
+    );
+    assert!(
+        !store
+            .events("run-failed", 100)
+            .await
+            .unwrap()
+            .iter()
+            .any(|line| line.contains("reuses the id of a carried result")),
+        "t2 was never carried, so its id needs no rename"
+    );
+}
+
+/// A brain that answers verification with per-criterion JSON: a queue of raw
+/// verdict payloads, the last one repeating, plus the two plans so a retry can
+/// be told apart. Every prompt is recorded for assertions.
+struct CriteriaBrain {
+    plan: serde_json::Value,
+    retry_plan: serde_json::Value,
+    verdicts: Mutex<Vec<serde_json::Value>>,
+    prompts: Mutex<Vec<String>>,
+}
+
+impl CriteriaBrain {
+    fn new(
+        plan: serde_json::Value,
+        retry_plan: serde_json::Value,
+        verdicts: Vec<serde_json::Value>,
+    ) -> Self {
+        Self {
+            plan,
+            retry_plan,
+            verdicts: Mutex::new(verdicts),
+            prompts: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+#[async_trait]
+impl Brain for CriteriaBrain {
+    async fn ask(&self, prompt: &str) -> anyhow::Result<String> {
+        self.prompts.lock().await.push(prompt.to_string());
+        if prompt.contains("planning node") || prompt.contains("resend ONLY") {
+            return Ok(if prompt.contains("WORK ALREADY COMPLETED") {
+                self.retry_plan.to_string()
+            } else {
+                self.plan.to_string()
+            });
+        }
+        if prompt.contains("Merge the worker outputs") {
+            return Ok("# deliverable\nmerged output".into());
+        }
+        if prompt.contains("Check the deliverable") {
+            let mut verdicts = self.verdicts.lock().await;
+            let verdict = if verdicts.len() > 1 {
+                verdicts.remove(0)
+            } else {
+                verdicts
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| json!({"verdict":"pass"}))
+            };
+            return Ok(verdict.to_string());
+        }
+        anyhow::bail!("unexpected prompt: {prompt}")
+    }
+
+    fn label(&self) -> String {
+        "criteria".into()
+    }
+
+    fn model(&self) -> String {
+        "criteria".into()
+    }
+}
+
+/// Every acceptance criterion is met and the verifier still says `fail`: the
+/// work is done and the objection is to the write-up, so a second round would
+/// repeat finished work. It must not run, and the run must say why.
+#[tokio::test]
+async fn a_report_fail_stops_after_round_one_and_keeps_the_synthesis() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = common::test_cfg(dir.path());
+    let bus = Arc::new(
+        Bus::open("run-report-fail", &dir.path().join("bus.sqlite"))
+            .await
+            .unwrap(),
+    );
+    let brain = Arc::new(CriteriaBrain::new(
+        json!({"tasks":[{"id":"t1","role":"researcher","brief":"find facts","depends_on":[]}]}),
+        json!({"tasks":[{"id":"fix","role":"writer","brief":"quote the path","depends_on":[]}]}),
+        vec![json!({
+            "verdict":"fail",
+            "criteria":[{"text":"it works","met":true,"evidence":"t1: output"}],
+            "issues":["the deliverable does not quote the path its evidence came from"]
+        })],
+    ));
+    let worker = Arc::new(RecordingWorker {
+        ids: Mutex::new(Vec::new()),
+    });
+    let store = Store::in_memory().await.unwrap();
+    let worker_trait: Arc<dyn Worker> = worker.clone();
+    let engine = Engine::new(
+        cfg.clone(),
+        store.clone(),
+        bus,
+        Arc::new(Api::new(&cfg).unwrap()),
+        brain.clone(),
+        worker_trait,
+        Arc::new(Mutex::new(HashSet::new())),
+        false,
+    );
+
+    let state = engine
+        .run(
+            "build a thing",
+            &["it works".into()],
+            "run-report-fail",
+            false,
+        )
+        .await
+        .expect("run");
+
+    assert_eq!(state.verdict.as_deref(), Some("fail"));
+    assert_eq!(
+        state.fail_kind.as_deref(),
+        Some("report"),
+        "all criteria met and still fail is a report fail"
+    );
+    assert_eq!(
+        state.rounds, 1,
+        "a report fail must not start a second round"
+    );
+    assert_eq!(
+        worker.ids.lock().await.clone(),
+        vec!["t1".to_string()],
+        "nothing is dispatched in a second round"
+    );
+    assert_eq!(
+        state.synthesis, "# deliverable\nmerged output",
+        "the synthesis stays the deliverable the operator reads"
+    );
+    assert!(
+        state
+            .issues
+            .iter()
+            .any(|issue| issue.contains("does not quote the path")),
+        "the objection reaches the operator: {:?}",
+        state.issues
+    );
+
+    let prompts = brain.prompts.lock().await.clone();
+    assert!(
+        !prompts
+            .iter()
+            .any(|prompt| prompt.contains("WORK ALREADY COMPLETED")),
+        "a report fail must not ask for a retry plan: {prompts:?}"
+    );
+    let verify_prompt = prompts
+        .iter()
+        .find(|prompt| prompt.contains("Check the deliverable"))
+        .expect("verify prompt");
+    assert!(
+        verify_prompt.contains("\"criteria\"") && verify_prompt.contains("\"met\""),
+        "the verifier is asked for a per-criterion judgement: {verify_prompt}"
+    );
+
+    let events = store.events("run-report-fail", 100).await.unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|line| line.contains("verdict fail (report)")),
+        "the run log must name the report fail: {events:?}"
+    );
+}
+
+/// An unmet criterion is missing work: the targeted retry round from the
+/// reuse path still runs and the run can recover to a pass.
+#[tokio::test]
+async fn a_work_fail_still_runs_the_targeted_second_round() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = common::test_cfg(dir.path());
+    let bus = Arc::new(
+        Bus::open("run-work-fail", &dir.path().join("bus.sqlite"))
+            .await
+            .unwrap(),
+    );
+    let brain = Arc::new(CriteriaBrain::new(
+        json!({"tasks":[{"id":"t1","role":"researcher","brief":"find facts","depends_on":[]}]}),
+        json!({"tasks":[{"id":"fix","role":"tester","brief":"run the test","depends_on":[]}]}),
+        vec![
+            json!({
+                "verdict":"fail",
+                "criteria":[{"text":"it works","met":false,"evidence":"no test output"}],
+                "issues":["no test evidence"]
+            }),
+            json!({
+                "verdict":"pass",
+                "criteria":[{"text":"it works","met":true,"evidence":"fix: test exit 0"}],
+                "issues":[]
+            }),
+        ],
+    ));
+    let worker = Arc::new(RecordingWorker {
+        ids: Mutex::new(Vec::new()),
+    });
+    let store = Store::in_memory().await.unwrap();
+    let worker_trait: Arc<dyn Worker> = worker.clone();
+    let engine = Engine::new(
+        cfg.clone(),
+        store.clone(),
+        bus,
+        Arc::new(Api::new(&cfg).unwrap()),
+        brain.clone(),
+        worker_trait,
+        Arc::new(Mutex::new(HashSet::new())),
+        false,
+    );
+
+    let state = engine
+        .run(
+            "build a thing",
+            &["it works".into()],
+            "run-work-fail",
+            false,
+        )
+        .await
+        .expect("run");
+
+    assert_eq!(state.rounds, 2, "an unmet criterion must retry");
+    assert_eq!(state.verdict.as_deref(), Some("pass"));
+    assert_eq!(state.fail_kind, None, "the final pass carries no fail kind");
+    let mut dispatched = worker.ids.lock().await.clone();
+    dispatched.sort();
+    assert_eq!(
+        dispatched,
+        vec!["fix".to_string(), "t1".to_string()],
+        "the retry dispatches only the remediation task"
+    );
+
+    let prompts = brain.prompts.lock().await.clone();
+    assert!(
+        prompts
+            .iter()
+            .any(|prompt| prompt.contains("WORK ALREADY COMPLETED")),
+        "a work fail uses the targeted round: {prompts:?}"
     );
 }
