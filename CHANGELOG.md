@@ -4,6 +4,16 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- **The README now answers "what is this and how do I start" in the first screen** (#6).
+  Intro, install, config, `doctor` and a first run come before anything else; verdicts, exit
+  codes and a troubleshooting table follow, then commands, configuration and the reference.
+  The Rust-vs-prototype comparison, invariants and architecture detail moved behind the
+  Development section instead of leading the document. No behavioural change.
+
 ## [2.7.0] — 2026-12-09
 
 A run is now honest about what it spent and what it is retrying. The second verification round
