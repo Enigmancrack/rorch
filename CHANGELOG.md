@@ -14,7 +14,7 @@ All notable changes to this project are documented here. The format follows
   The Rust-vs-prototype comparison, invariants and architecture detail moved behind the
   Development section instead of leading the document. No behavioural change.
 
-## [2.7.0] — 2026-12-09
+## [2.7.0] — 2026-12-13
 
 A run is now honest about what it spent and what it is retrying. The second verification round
 does not re-dispatch work that already passed, a failed verdict says whether the **work** or only
