@@ -5,8 +5,9 @@ State of the project for whoever (agent or human) continues next. Companion to
 
 ## Current state
 
-- **Version:** 2.7.0 in the tree, not tagged yet. `v2.5.0` is the last release: a **Linux**
-  release with tag `v2.5.0`, Linux archives for x86_64-gnu, x86_64-musl and aarch64-gnu, each
+- **Version:** 2.7.0 tagged `v2.7.0` and published on 2026-12-13, after the full gate passed on
+  the tagged tree. `v2.6.0` was the release before it. Every release is a **Linux** release with
+  archives for x86_64-gnu, x86_64-musl and aarch64-gnu, each
   with a sha256 plus a combined `SHA256SUMS`. 2.6.0 added `run --plan/--dry-run/--no-verify` and
   fixed `rorch doctor` for `[llm] via = "session"`; 2.7.0 adds the targeted second round, fail
   classification with exit `3`, `--rounds`, the stale sweep, `status --usage` and goal-fingerprint
@@ -20,8 +21,12 @@ State of the project for whoever (agent or human) continues next. Companion to
   an OpenAI-compatible brain endpoint.
 - **Code gate (Linux):** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
   `cargo test --all-targets`, `rust-anything spec check .` and `rustup run 1.89.0 cargo check
-  --all-targets` last passed on the 2.6.0 tree (2026-12-08). The 2.7.0 tree has only been
-  `cargo build --release`-verified so far; rerun the full gate before tagging.
+  --all-targets` **pass on the 2.7.0 tree** (rerun 2026-12-13: 161 tests green across all buckets,
+  `spec check` → `orch: done`, 9 of 9 approved cases, MSRV check finished in 45.71 s). Pitfall
+  that fakes a broken tree: `/usr/local/bin/clippy-driver` (a foreign, root-owned build) shadows
+  the rustup shim and makes clippy emit thousands of `E0514` "incompatible rustc" errors — run
+  the gate with `PATH="$HOME/.cargo/bin:$PATH"`, and `rm -rf target/debug` if the cache was
+  built by a different compiler.
 - **Verify semantics (2.7.0):** a failed verdict carries `fail_kind`. `work` = a criterion is
   unmet and a retry can help; `report` = the deliverable is done and the verifier objects to the
   write-up, so **no second round is dispatched** — the run ends with `REPORT FAIL`, the
@@ -69,8 +74,9 @@ State of the project for whoever (agent or human) continues next. Companion to
   ignores the guard is cancelled with `The configuration 'macos-14-arm64-us-default' is not
   supported` — so no native macOS build has passed anywhere yet. (b) The external `mcpfs`
   backend cannot be built against macFUSE.
-- **Spec gate:** `rust-anything spec check .` with six approved CLI cases (the `version` and
-  `mcpfs_help` snapshots were approved on 2026-12-05).
+- **Spec gate:** `rust-anything spec check .` with nine approved CLI cases (the `version` and
+  `mcpfs_help` snapshots were approved on 2026-12-05; `version` was re-approved on 2026-12-13 for
+  the 2.7.0 bump).
 - **Coverage of behaviour:** API client (retry, poll, interrupt, export, bounded bodies), full
   pipeline (pass, targeted second round that reuses finished tasks, report fail with exit `3`,
   planning repair and local fallback, DAG cycle rejection, stalled
