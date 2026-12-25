@@ -51,7 +51,22 @@ fn default_round_budget_is_two() {
 fn unknown_role_falls_back_to_explore() {
     let cfg = Config::default();
     assert_eq!(cfg.agent_for("nope"), "explore");
-    assert_eq!(cfg.agent_for("reviewer"), "code-reviewer");
+}
+
+#[test]
+fn default_agents_exist_in_a_stock_opencode() {
+    let cfg = Config::default();
+    for role in ["planner", "coder", "tester", "writer"] {
+        assert_eq!(
+            cfg.agent_for(role),
+            "general",
+            "{role} must be able to write"
+        );
+    }
+    for role in ["researcher", "reviewer"] {
+        assert_eq!(cfg.agent_for(role), "explore", "{role} has no edit tools");
+    }
+    assert_eq!(cfg.brain_agent, "general");
 }
 
 #[test]

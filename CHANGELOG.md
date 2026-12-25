@@ -6,8 +6,16 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- Default agents are now ones a stock OpenCode ships. `planner`, `coder`, `tester`, `writer` and
+  `[llm] brain_agent` use `general`; `reviewer` uses `explore`. Before, four roles named agents that
+  do not exist there and the default coder had no edit tools. **The default coder can now edit
+  files**; set `[subagent.role_agents] coder = "explore"` for the old behaviour.
+
 ### Fixed
 
+- README: the prebuilt-binary steps checked a `.sha256` file they never downloaded.
 - **The README now answers "what is this and how do I start" in the first screen** (#6).
   Intro, install, config, `doctor` and a first run come before anything else; verdicts, exit
   codes and a troubleshooting table follow, then commands, configuration and the reference.

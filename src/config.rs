@@ -180,7 +180,7 @@ impl Default for Config {
             max_consults: 2,
             request_timeout: 600,
             via: "http".into(),
-            brain_agent: "planner".into(),
+            brain_agent: "general".into(),
             executor: "session".into(),
             worker_timeout: 900,
             task_timeout: 1800,
@@ -212,14 +212,16 @@ impl Default for Config {
     }
 }
 
+/// Only agents a stock OpenCode ships (`general`, `explore`): the server accepts an unknown
+/// agent name when a session is created, so a missing one would not fail early.
 pub fn default_role_agents() -> HashMap<String, String> {
     HashMap::from([
-        ("planner".to_string(), "planner".to_string()),
+        ("planner".to_string(), "general".to_string()),
         ("researcher".to_string(), "explore".to_string()),
-        ("coder".to_string(), "explore".to_string()),
-        ("reviewer".to_string(), "code-reviewer".to_string()),
-        ("tester".to_string(), "e2e-runner".to_string()),
-        ("writer".to_string(), "doc-updater".to_string()),
+        ("coder".to_string(), "general".to_string()),
+        ("reviewer".to_string(), "explore".to_string()),
+        ("tester".to_string(), "general".to_string()),
+        ("writer".to_string(), "general".to_string()),
     ])
 }
 
