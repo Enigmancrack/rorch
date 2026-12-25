@@ -25,36 +25,57 @@ a chat restart (`rorch resume`) · "done" is a verdict, not a feeling.
 
 ## Quick start
 
-**You need:** a running OpenCode server (`~/.local/state/opencode/service.json`, or `RORCH_API_URL`
-+ `RORCH_API_PASSWORD`), an OpenAI-compatible `/v1` endpoint for the brain (planning and
-verification), and Linux. Rust `1.89`+ only if you build from source — macOS is **not supported in
-this release** ([docs/macos.md](docs/macos.md) says what works and what does not).
+**You need:** Linux and a running [OpenCode](https://opencode.ai) server. That is all if you start
+rorch from inside an OpenCode chat; from a plain terminal you also need an OpenAI-compatible `/v1`
+endpoint for planning and verification. macOS is **not supported in this release**
+([docs/macos.md](docs/macos.md)).
 
 ### 1. Install
 
 ```bash
-git clone https://github.com/Enigmancrack/rorch && cd rorch
-./install.sh      # cargo build --release → ~/.local/bin/rorch (plus the `orch` alias)
+mkdir -p ~/.local/bin
+curl -fsSL https://github.com/Enigmancrack/rorch/releases/latest/download/rorch-x86_64-unknown-linux-musl.tar.gz | tar xz -C ~/.local/bin rorch
+rorch --version
 ```
 
-`install.sh` is the supported path: it builds with the repo's profile, installs the binary, points
-`orch` at it, registers the `rorch` agent in `~/.config/opencode/opencode.json` (idempotent, keeps
-`.bak-rorch`) so worker sessions are labelled, and prints the version. Re-run it after every
-`cargo build` so the installed copy never drifts from `target/release`.
+A static binary, no toolchain needed. On ARM use `rorch-aarch64-unknown-linux-gnu.tar.gz`.
 
-No toolchain? Every release attaches `rorch-x86_64-unknown-linux-gnu`,
-`rorch-aarch64-unknown-linux-gnu` and a static `rorch-x86_64-unknown-linux-musl`, each with a
-`.sha256`:
+<details>
+<summary>Verify the checksum first, or build from source</summary>
 
 ```bash
-curl -LO https://github.com/Enigmancrack/rorch/releases/latest/download/rorch-x86_64-unknown-linux-gnu.tar.gz
-sha256sum -c rorch-x86_64-unknown-linux-gnu.tar.gz.sha256
-tar xzf rorch-x86_64-unknown-linux-gnu.tar.gz && install -m755 rorch ~/.local/bin/rorch
+curl -fLO https://github.com/Enigmancrack/rorch/releases/latest/download/rorch-x86_64-unknown-linux-musl.tar.gz
+curl -fLO https://github.com/Enigmancrack/rorch/releases/latest/download/rorch-x86_64-unknown-linux-musl.tar.gz.sha256
+sha256sum -c rorch-x86_64-unknown-linux-musl.tar.gz.sha256
+tar xzf rorch-x86_64-unknown-linux-musl.tar.gz && install -Dm755 rorch ~/.local/bin/rorch
 ```
+
+From source (Rust `1.89`+):
+
+```bash
+git clone https://github.com/Enigmancrack/rorch && cd rorch
+./install.sh
+```
+
+`install.sh` also adds the `orch` alias and registers the `rorch` agent in
+`~/.config/opencode/opencode.json` (idempotent, keeps `.bak-rorch`). Re-run it after every
+`cargo build` so the installed copy never drifts from `target/release`.
+
+</details>
 
 ### 2. Point it at a model
 
-`~/.config/rorch/config.toml` (priority: config → environment → defaults):
+Put one of these in `~/.config/rorch/config.toml`.
+
+**Inside an OpenCode chat** — reuse the chat's own model, no endpoint or key:
+
+```toml
+[llm]
+via = "session"
+model = ""
+```
+
+**From a plain terminal** — any OpenAI-compatible endpoint:
 
 ```toml
 [llm]
@@ -62,8 +83,8 @@ base_url = "http://127.0.0.1:3334/v1"
 model = "auto"            # resolved against /v1/models, cached 6 h in ~/.cache/rorch/models.json
 ```
 
-`RORCH_BASE_URL`, `RORCH_API_KEY` and `RORCH_MODEL` override it; `rorch models` shows what `auto`
-resolved to.
+`RORCH_BASE_URL`, `RORCH_API_KEY` and `RORCH_MODEL` override the second form; `rorch models` shows
+what `auto` resolved to.
 
 ### 3. Check the plumbing
 
@@ -226,17 +247,17 @@ link_parent = true
 | `tools` | in-process ReAct over read-only tools (`read_file`, `list_dir`, `grep`, sandboxed `shell`) |
 | `llm` | one text call to the brain, no tools |
 
-Role → agent defaults (`[subagent.role_agents]`): `planner→planner`, `researcher→explore`,
-`coder→explore`, `reviewer→code-reviewer`, `tester→e2e-runner`, `writer→doc-updater`. Worker
-sessions are ordinary OpenCode agents, so the agent decides what a worker may do: the default
-`coder` is `explore`, which cannot write files. For a write-capable worker that still carries the
-`rorch` label, register `contrib/opencode/agent-rorch.json` and set `coder = "rorch"`.
+Role → agent defaults (`[subagent.role_agents]`): `planner`, `coder`, `tester` and `writer` →
+`general`, `researcher` and `reviewer` → `explore`. Both ship with OpenCode. Worker sessions are
+ordinary OpenCode agents, so the agent decides what a worker may do: `general` can edit files,
+`explore` has no edit tools. To keep the coder from editing, set `coder = "explore"`. For workers
+labelled `rorch`, register `contrib/opencode/agent-rorch.json` and set `coder = "rorch"`.
 `[subagent] agent` overrides the whole mapping, `top_level = true` puts workers in the main session
 list, and `link_parent = true` posts a `subagent` card into the parent transcript (queued with
 `resume: false` — it never wakes the chat and costs no model call).
 
-`[llm] via = "session"` (opt-in) uses a child session of the `planner` agent, polled instead of
-awaited; it needs `OPENCODE_SESSION_ID` (or `RORCH_PARENT_SESSION`) and otherwise falls back to HTTP
+`[llm] via = "session"` (opt-in) uses a child session of the `general` agent (`brain_agent`), polled
+instead of awaited; it needs `OPENCODE_SESSION_ID` (or `RORCH_PARENT_SESSION`) and otherwise falls back to HTTP
 with a warning on stderr.
 
 The `tools` shell is not a general shell: the binary must be a bare name from a fixed read-only

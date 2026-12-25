@@ -5,7 +5,8 @@ State of the project for whoever (agent or human) continues next. Companion to
 
 ## Current state
 
-- **Version:** 2.7.0 tagged `v2.7.0` and published on 2026-12-13, after the full gate passed on
+- **Version:** 2.7.1 is a patch on top of 2.7.0: default agents that exist in a stock OpenCode
+  (`general`, `explore`) and working README install steps. 2.7.0 was tagged `v2.7.0` and published on 2026-12-13, after the full gate passed on
   the tagged tree. `v2.6.0` was the release before it. Every release is a **Linux** release with
   archives for x86_64-gnu, x86_64-musl and aarch64-gnu, each
   with a sha256 plus a combined `SHA256SUMS`. 2.6.0 added `run --plan/--dry-run/--no-verify` and
@@ -91,7 +92,7 @@ State of the project for whoever (agent or human) continues next. Companion to
 ```bash
 cargo test                        # offline
 cargo build --release
-./target/release/rorch --version  # rorch 2.7.0
+./target/release/rorch --version  # rorch 2.7.1
 ./target/release/rorch graph      # no server needed
 ./target/release/rorch explain    # needs a config, no server needed
 ```
