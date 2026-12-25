@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [2.7.1] — 2026-12-25
+
 ### Changed
 
 - Default agents are now ones a stock OpenCode ships. `planner`, `coder`, `tester`, `writer` and
